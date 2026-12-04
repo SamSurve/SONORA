@@ -101,7 +101,7 @@ def validate_and_decode_artwork(artwork_input: str) -> tuple[bytes, str]:
         expected_ext = SUPPORTED_IMAGE_TYPES[mime_hint]
         if expected_ext != detected_ext:
             logger.warning(
-                "MIME hint '%s' does not match detected magic bytes extension '%s'. Using detected.",
+                "MIME hint '%s' mismatched detected magic bytes extension '%s'; using detected.",
                 mime_hint,
                 detected_ext,
             )
@@ -166,7 +166,9 @@ class MetadataOverride(BaseModel):
                     raise ValueError("Year must be between 1000 and 2100.")
                 return year_int
             except ValueError:
-                raise ValueError(f"Invalid release year: '{v}'. Must be a 4-digit number.") from None
+                raise ValueError(
+                    f"Invalid release year: '{v}'. Must be a 4-digit number."
+                ) from None
         raise ValueError(f"Invalid year type: {type(v).__name__}")
 
     @field_validator("artwork", mode="before")

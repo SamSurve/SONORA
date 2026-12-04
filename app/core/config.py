@@ -163,7 +163,9 @@ except ImportError:
 
             self.YTDLP_PROXY: str | None = os.getenv("YTDLP_PROXY")
             raw_cookies = os.getenv("YTDLP_COOKIES_PATH")
-            self.YTDLP_COOKIES_PATH: Path | None = Path(raw_cookies.strip()) if raw_cookies else None
+            self.YTDLP_COOKIES_PATH: Path | None = (
+                Path(raw_cookies.strip()) if raw_cookies else None
+            )
 
             self.CANONICAL_BASE_URL: str = os.getenv("CANONICAL_BASE_URL", "https://sonora.app")
             self.ENABLE_SECURITY_HEADERS: bool = (

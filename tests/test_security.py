@@ -1,16 +1,341 @@
-"""Automated Security & SSRF Defense Test Suite."""
+"""Comprehensive Automated Test Suite for SSRF Defense & DNS Rebinding Mitigation (SEC-02).
+
+Validates:
+1. Public hostname with public IP -> allowed.
+2. Public hostname with private IP -> rejected.
+3. TOCTOU DNS rebinding (preflight public, socket connect private) -> rejected.
+4. IPv4 loopback variations (127.0.0.1, 127.255.255.254) -> rejected.
+5. IPv6 loopback variations (::1, ::ffff:127.0.0.1) -> rejected.
+6. RFC1918 private IPv4 (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) -> rejected.
+7. Link-local addresses (169.254.169.254, fe80::1) -> rejected.
+8. Cloud metadata targets (169.254.169.254, fd00:ec2::254) -> rejected.
+9. Redirect from public host to private host -> rejected.
+10. Multi-IP DNS resolution containing a private address -> rejected.
+11. Obfuscated IP representations (DWORD, Octal, Hex) -> rejected.
+12. Safe socket connection factory pinning in yt-dlp networking layer.
+"""
 
 import socket
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from app.core.security import (
     InvalidURLException,
     SSRFSecurityException,
+    is_ip_blocked,
+    safe_create_connection,
     validate_redirect,
     validate_url,
 )
+from app.engine.ytdlp_engine import install_ssrf_redirect_protection
+
+
+class TestSSRFAndDnsRebinding:
+    """Deterministic security tests for SSRF and DNS rebinding mitigation."""
+
+    def test_public_hostname_allowed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Verifies public hostname resolving to public IP is permitted."""
+        mock_addrinfo = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ]
+        monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: mock_addrinfo)
+
+        is_valid, url, ips = validate_url("https://example.com/audio.mp3", resolve_dns=True)
+        assert is_valid is True
+        assert "93.184.216.34" in ips
+
+    def test_public_hostname_resolving_to_private_ip_rejected(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verifies domain resolving to private IP is blocked during validation."""
+        mock_addrinfo = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.50", 443))
+        ]
+        monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: mock_addrinfo)
+
+        with pytest.raises(SSRFSecurityException, match="restricted/private IP"):
+            validate_url("https://malicious-domain.com/track", resolve_dns=True)
+
+    def test_dns_rebinding_toctou_socket_connection_rejected(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Simulates TOCTOU DNS rebinding: preflight public IP, socket-time resolution private."""
+        # Preflight passes with public IP
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, *args, **kwargs: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))
+            ],
+        )
+        is_valid, _, _ = validate_url("https://rebind.attacker.com/song", resolve_dns=True)
+        assert is_valid is True
+
+        # Now DNS rebinds to 127.0.0.1 at socket connect time
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, *args, **kwargs: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))
+            ],
+        )
+
+        mock_socket_func = MagicMock()
+        with pytest.raises(SSRFSecurityException, match="DNS rebinding / SSRF attempt blocked"):
+            safe_create_connection(
+                ("rebind.attacker.com", 443),
+                _create_socket_func=mock_socket_func,
+            )
+        # Socket connect must NEVER have been called
+        mock_socket_func.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "ip_str",
+        [
+            "127.0.0.1",
+            "127.0.0.2",
+            "127.255.255.254",
+            "0.0.0.0",
+        ],
+    )
+    def test_ipv4_loopback_rebinding_rejected(
+        self, monkeypatch: pytest.MonkeyPatch, ip_str: str
+    ) -> None:
+        """Verifies all IPv4 loopback / current network variations are blocked."""
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, *args, **kwargs: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip_str, port))
+            ],
+        )
+        mock_socket_func = MagicMock()
+        with pytest.raises(SSRFSecurityException):
+            safe_create_connection(
+                ("loopback.example.com", 80),
+                _create_socket_func=mock_socket_func,
+            )
+        mock_socket_func.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "ip_str",
+        [
+            "::1",
+            "::ffff:127.0.0.1",
+            "::ffff:192.168.1.1",
+            "::",
+        ],
+    )
+    def test_ipv6_loopback_and_mapped_rebinding_rejected(
+        self, monkeypatch: pytest.MonkeyPatch, ip_str: str
+    ) -> None:
+        """Verifies IPv6 loopback and IPv4-mapped IPv6 restricted addresses are blocked."""
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, *args, **kwargs: [
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", (ip_str, port))
+            ],
+        )
+        mock_socket_func = MagicMock()
+        with pytest.raises(SSRFSecurityException):
+            safe_create_connection(
+                ("ipv6-loopback.example.com", 80),
+                _create_socket_func=mock_socket_func,
+            )
+        mock_socket_func.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "ip_str",
+        [
+            "10.0.0.1",
+            "10.254.0.1",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.0.1",
+            "192.168.254.254",
+        ],
+    )
+    def test_rfc1918_private_rebinding_rejected(
+        self, monkeypatch: pytest.MonkeyPatch, ip_str: str
+    ) -> None:
+        """Verifies RFC 1918 private IPv4 networks are blocked at socket creation."""
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, *args, **kwargs: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip_str, port))
+            ],
+        )
+        mock_socket_func = MagicMock()
+        with pytest.raises(SSRFSecurityException):
+            safe_create_connection(
+                ("private.example.com", 80),
+                _create_socket_func=mock_socket_func,
+            )
+        mock_socket_func.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "ip_str",
+        [
+            "169.254.1.1",
+            "169.254.169.254",
+            "fe80::1",
+            "fe80::dead:beef",
+        ],
+    )
+    def test_link_local_rebinding_rejected(
+        self, monkeypatch: pytest.MonkeyPatch, ip_str: str
+    ) -> None:
+        """Verifies link-local IPv4 and IPv6 addresses are blocked."""
+        af = socket.AF_INET6 if ":" in ip_str else socket.AF_INET
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, *args, **kwargs: [
+                (af, socket.SOCK_STREAM, 6, "", (ip_str, port))
+            ],
+        )
+        mock_socket_func = MagicMock()
+        with pytest.raises(SSRFSecurityException):
+            safe_create_connection(
+                ("linklocal.example.com", 80),
+                _create_socket_func=mock_socket_func,
+            )
+        mock_socket_func.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "ip_str",
+        [
+            "169.254.169.254",
+            "fd00:ec2::254",
+            "fc00::1",
+        ],
+    )
+    def test_cloud_metadata_and_ula_rejected(
+        self, monkeypatch: pytest.MonkeyPatch, ip_str: str
+    ) -> None:
+        """Verifies cloud metadata and IPv6 ULA (RFC 4193) endpoints are rejected."""
+        af = socket.AF_INET6 if ":" in ip_str else socket.AF_INET
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, *args, **kwargs: [
+                (af, socket.SOCK_STREAM, 6, "", (ip_str, port))
+            ],
+        )
+        mock_socket_func = MagicMock()
+        with pytest.raises(SSRFSecurityException):
+            safe_create_connection(
+                ("metadata.attacker.com", 80),
+                _create_socket_func=mock_socket_func,
+            )
+        mock_socket_func.assert_not_called()
+
+    def test_redirect_from_public_to_private_rejected(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verifies redirect following validates new location against SSRF boundaries."""
+        # Initial URL is public
+        current_url = "https://public.example.com/track"
+        # Redirect location points to internal IP
+        location_header = "http://127.0.0.1:8000/internal-stream"
+
+        with pytest.raises(SSRFSecurityException):
+            validate_redirect(current_url, location_header)
+
+    def test_redirect_relative_to_private_rejected(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verifies relative redirect resolving to private endpoint is rejected."""
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, *args, **kwargs: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", port))
+            ],
+        )
+        current_url = "https://internal-service.local/track"
+        with pytest.raises(SSRFSecurityException):
+            validate_redirect(current_url, "/secret-data")
+
+    def test_multiple_ip_resolution_with_one_private_rejected(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verifies dual-homed DNS response containing any private IP is rejected."""
+        mock_addrinfo = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443)),
+        ]
+        monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: mock_addrinfo)
+
+        mock_socket_func = MagicMock()
+        with pytest.raises(SSRFSecurityException, match="DNS rebinding / SSRF attempt blocked"):
+            safe_create_connection(
+                ("dual-homed.example.com", 443),
+                _create_socket_func=mock_socket_func,
+            )
+        mock_socket_func.assert_not_called()
+
+    def test_direct_ip_literal_validation(self) -> None:
+        """Verifies direct IP literals are checked without DNS resolution."""
+        assert is_ip_blocked("127.0.0.1") is True
+        assert is_ip_blocked("10.1.2.3") is True
+        assert is_ip_blocked("169.254.169.254") is True
+        assert is_ip_blocked("::1") is True
+        assert is_ip_blocked("fe80::1") is True
+        assert is_ip_blocked("8.8.8.8") is False
+        assert is_ip_blocked("1.1.1.1") is False
+
+    @pytest.mark.parametrize(
+        "bad_host",
+        [
+            "2130706433",  # DWORD for 127.0.0.1
+            "0x7f000001",  # Hex for 127.0.0.1
+            "0177.0.0.1",  # Octal octet
+            "localhost",
+            "service.local",
+            "corp.internal",
+            "router.lan",
+        ],
+    )
+    def test_obfuscated_and_internal_hostnames_rejected(self, bad_host: str) -> None:
+        """Verifies obfuscated IP notations and internal TLDs are rejected."""
+        with pytest.raises((SSRFSecurityException, InvalidURLException)):
+            validate_url(f"http://{bad_host}/media", resolve_dns=False)
+
+    def test_safe_create_connection_success_with_public_ip(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verifies safe_create_connection connects successfully to public destination."""
+        mock_addrinfo = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ]
+        monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: mock_addrinfo)
+
+        mock_sock = MagicMock()
+        mock_socket_func = MagicMock(return_value=mock_sock)
+
+        sock = safe_create_connection(
+            ("example.com", 443),
+            timeout=10.0,
+            _create_socket_func=mock_socket_func,
+        )
+        assert sock == mock_sock
+        mock_socket_func.assert_called_once()
+        called_ip_addr = mock_socket_func.call_args[0][0]
+        assert called_ip_addr[4][0] == "93.184.216.34"
+
+    def test_ytdlp_networking_hook_integration(self) -> None:
+        """Verifies install_ssrf_redirect_protection wires safe_create_connection into yt-dlp."""
+        install_ssrf_redirect_protection()
+
+        import yt_dlp.networking._helper as ytdlp_helper
+        import yt_dlp.networking._urllib as ytdlp_urllib
+
+        assert ytdlp_helper.create_connection == safe_create_connection
+        assert ytdlp_urllib.create_connection == safe_create_connection
 
 
 class TestProtocolAndFormatValidation:

@@ -5,69 +5,353 @@ enforces cooperative cancellation, and structures single vs. playlist options.
 """
 
 import logging
+import re
+import socket
+import sys
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
+import urllib3
+import urllib3.connection
 import yt_dlp
 
 from app.core.config import settings
-from app.core.constants import AudioFormat, DownloadProfile
-from app.core.security import validate_redirect, validate_url
+from app.core.constants import (
+    AudioFormat,
+    DownloadProfile,
+    parse_and_validate_audio_target,
+)
+from app.core.security import (
+    InvalidURLException,
+    SSRFSecurityException,
+    safe_create_connection,
+    validate_redirect,
+    validate_url,
+)
 from app.engine.ffmpeg_locator import get_ffmpeg_path
 
 logger = logging.getLogger(__name__)
 
+_director_ssrf_state = threading.local()
+
+
+class _SSRFBlockedRequestError(yt_dlp.networking.exceptions.RequestError):
+    """Internal RequestError carrier so RequestDirector halts without handler fallback."""
+
+    def __init__(self, original: Exception) -> None:
+        super().__init__(msg=str(original), cause=original)
+        self.original = original
+
+
+def _raise_for_director(exc: Exception) -> NoReturn:
+    if getattr(_director_ssrf_state, "depth", 0) > 0:
+        raise _SSRFBlockedRequestError(exc) from exc
+    raise exc
+
+
+def _extract_request_url(request: Any) -> str | None:
+    req_url = getattr(request, "url", None)
+    if not req_url and hasattr(request, "full_url"):
+        req_url = request.full_url
+    if not req_url and hasattr(request, "get_full_url"):
+        req_url = request.get_full_url()
+    return req_url if isinstance(req_url, str) else None
+
+
+_WINDOWS_DRIVE_PATH_RE = re.compile(r"^[a-zA-Z]:(?:[\\/]|$)")
+_URI_SCHEME_PREFIX_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.-]*):")
+
+
+def _validate_ffmpeg_fd_input(raw_target: Any) -> None:
+    """Blocks remote/network URL handoff to external FFmpegFD processes.
+
+    External ``ffmpeg.exe`` performs its own C/libavformat DNS resolution, HTTP
+    redirects, and sub-manifest/fragment fetches outside Python's socket and
+    redirect hooks. Only local filesystem media paths and explicit pipe inputs
+    (``-`` / ``pipe:``) are permitted in ``FFmpegFD``.
+    """
+    if not isinstance(raw_target, str) or not raw_target.strip():
+        raise InvalidURLException("FFmpeg input target must be a non-empty string.")
+
+    target = raw_target.strip()
+    if target == "-" or re.fullmatch(r"pipe:(?:\d+)?", target, re.IGNORECASE):
+        return
+
+    if target.startswith("//"):
+        raise SSRFSecurityException(
+            "External FFmpeg protocol-relative network target is blocked by SSRF policy."
+        )
+
+    if not _WINDOWS_DRIVE_PATH_RE.match(target):
+        scheme_match = _URI_SCHEME_PREFIX_RE.match(target)
+        if scheme_match:
+            scheme = scheme_match.group(1).lower()
+            if scheme in ("http", "https"):
+                raise SSRFSecurityException(
+                    "External FFmpeg remote HTTP/HTTPS handoff is blocked by SSRF policy; "
+                    "use native Python downloaders."
+                )
+            raise InvalidURLException(
+                f"Unsupported FFmpeg input protocol '{scheme_match.group(1)}'."
+            )
+
+    if Path(target).suffix.lower() in (".m3u8", ".mpd"):
+        raise SSRFSecurityException(
+            "External FFmpeg manifest playlist handoff is blocked by SSRF policy."
+        )
+
+
+class _SafeUrllib3HTTPConnection(urllib3.connection.HTTPConnection):
+    """Scoped urllib3 HTTP connection enforcing SSRF-safe socket creation for yt-dlp."""
+
+    def _new_conn(self) -> socket.socket:
+        try:
+            sock = safe_create_connection(
+                (self._dns_host, self.port),
+                timeout=self.timeout,
+                source_address=self.source_address,
+                socket_options=self.socket_options,
+            )
+        except (SSRFSecurityException, InvalidURLException):
+            raise
+        except TimeoutError as e:
+            raise urllib3.exceptions.ConnectTimeoutError(
+                self,
+                f"Connection to {self.host} timed out. (connect timeout={self.timeout})",
+            ) from e
+        except OSError as e:
+            raise urllib3.exceptions.NewConnectionError(
+                self, f"Failed to establish a new connection: {e}"
+            ) from e
+
+        sys.audit("http.client.connect", self, self.host, self.port)
+        return sock
+
+
+class _SafeUrllib3HTTPSConnection(_SafeUrllib3HTTPConnection, urllib3.connection.HTTPSConnection):
+    """Scoped urllib3 HTTPS connection preserving SNI while pinning validated sockets."""
+
+
+class _SafeUrllib3HTTPConnectionPool(urllib3.HTTPConnectionPool):
+    ConnectionCls = _SafeUrllib3HTTPConnection
+
+
+class _SafeUrllib3HTTPSConnectionPool(urllib3.HTTPSConnectionPool):
+    ConnectionCls = _SafeUrllib3HTTPSConnection
+
 
 def install_ssrf_redirect_protection() -> None:
-    """Hooks into yt-dlp's networking layer to validate targets against SSRF rules.
+    """Hooks into yt-dlp's networking layer to validate targets and eliminate DNS rebinding TOCTOU.
 
-    Validates HTTP/HTTPS redirects and outgoing HTTP requests initiated by yt-dlp's urllib
-    networking layer against private IP ranges and dangerous schemes.
-
-    Note on DNS Rebinding (TOCTOU / HIGH-01): While socket-level IP pinning requires custom
-    low-level transport factories, pre-send re-validation and redirect inspection strictly
-    enforce that all resolved IP addresses belong to public, non-reserved ranges at the time
-    of each outbound network request.
+    Enforces:
+    1. RequestDirector abort propagation so SSRF/URL errors halt immediately rather than
+       falling through to secondary request handlers.
+    2. UrllibRH pre-send validation, RedirectHandler per-hop redirect validation, and
+       urllib socket factory pinning (`safe_create_connection`).
+    3. RequestsRH pre-send validation, RequestsSession per-hop redirect validation, and
+       scoped urllib3 pool connection pinning preserving HTTPS SNI without polluting
+       unrelated `requests` / `urllib3` / `urllib` usage.
+    4. Fail-closed guard blocking remote HTTP/HTTPS, non-local protocol, and manifest
+       handoff to external FFmpegFD subprocesses (``hls_prefer_native=True`` and
+       ``external_downloader='native'`` keep supported VOD HLS/DASH streams inside Python
+       networking hooks).
     """
-    try:
-        from yt_dlp.networking._urllib import RedirectHandler as YtdlpRedirectHandler
+    import yt_dlp.networking._helper as ytdlp_helper
+    import yt_dlp.networking._requests as ytdlp_requests
+    import yt_dlp.networking._urllib as ytdlp_urllib
+    from yt_dlp.downloader.external import FFmpegFD
+    from yt_dlp.networking._requests import (
+        RequestsHTTPAdapter,
+        RequestsRH,
+        RequestsSession,
+    )
+    from yt_dlp.networking._urllib import RedirectHandler as YtdlpRedirectHandler
+    from yt_dlp.networking._urllib import UrllibRH
+    from yt_dlp.networking.common import RequestDirector
 
-        if not hasattr(YtdlpRedirectHandler, "_orig_redirect_request"):
-            YtdlpRedirectHandler._orig_redirect_request = YtdlpRedirectHandler.redirect_request
+    if not hasattr(RequestDirector, "_orig_send"):
+        if not hasattr(RequestDirector, "send"):
+            raise RuntimeError("RequestDirector.send hook point is missing")
+        orig_director_send = RequestDirector.send
+        RequestDirector._orig_send = orig_director_send  # type: ignore[attr-defined]
 
-            def _safe_ytdlp_redirect(self, req, fp, code, msg, headers, newurl):
-                current_url = req.full_url if hasattr(req, "full_url") else req.get_full_url()
+        def _safe_director_send(self: Any, request: Any) -> Any:
+            _director_ssrf_state.depth = getattr(_director_ssrf_state, "depth", 0) + 1
+            try:
+                return orig_director_send(self, request)
+            except _SSRFBlockedRequestError as blocked_err:
+                raise blocked_err.original from None
+            finally:
+                _director_ssrf_state.depth = max(0, _director_ssrf_state.depth - 1)
+
+        RequestDirector.send = _safe_director_send  # type: ignore[method-assign]
+
+    if not hasattr(YtdlpRedirectHandler, "_orig_redirect_request"):
+        if not hasattr(YtdlpRedirectHandler, "redirect_request"):
+            raise RuntimeError("yt-dlp RedirectHandler.redirect_request hook point is missing")
+        YtdlpRedirectHandler._orig_redirect_request = (  # type: ignore[attr-defined]
+            YtdlpRedirectHandler.redirect_request
+        )
+
+        def _safe_ytdlp_redirect(
+            self: Any, req: Any, fp: Any, code: Any, msg: Any, headers: Any, newurl: Any
+        ) -> Any:
+            current_url = req.full_url if hasattr(req, "full_url") else req.get_full_url()
+            try:
                 validate_redirect(current_url, newurl)
-                return YtdlpRedirectHandler._orig_redirect_request(
-                    self, req, fp, code, msg, headers, newurl
-                )
+            except (SSRFSecurityException, InvalidURLException) as exc:
+                _raise_for_director(exc)
+            return YtdlpRedirectHandler._orig_redirect_request(  # type: ignore[attr-defined]
+                self, req, fp, code, msg, headers, newurl
+            )
 
-            YtdlpRedirectHandler.redirect_request = _safe_ytdlp_redirect
-    except (ImportError, AttributeError):
-        pass
+        YtdlpRedirectHandler.redirect_request = _safe_ytdlp_redirect  # type: ignore[method-assign]
 
-    try:
-        from yt_dlp.networking._urllib import UrllibHandler
+    if not hasattr(UrllibRH, "_send"):
+        raise RuntimeError("yt-dlp UrllibRH._send hook point is missing")
+    if not hasattr(UrllibRH, "_orig_send"):
+        orig_urllib_send = UrllibRH._send
+        UrllibRH._orig_send = orig_urllib_send  # type: ignore[attr-defined]
 
-        send_attr = "_send" if hasattr(UrllibHandler, "_send") else "send"
-        if hasattr(UrllibHandler, send_attr) and not hasattr(UrllibHandler, "_orig_send"):
-            orig_send = getattr(UrllibHandler, send_attr)
-            UrllibHandler._orig_send = orig_send
+        def _safe_urllib_send(self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
+            req_url = _extract_request_url(request)
+            try:
+                if not req_url:
+                    raise InvalidURLException("URL must be a non-empty string.")
+                validate_url(req_url, resolve_dns=True)
+                return orig_urllib_send(self, request, *args, **kwargs)
+            except (SSRFSecurityException, InvalidURLException) as exc:
+                _raise_for_director(exc)
 
-            def _safe_urllib_send(self, request, *args, **kwargs):
-                req_url = getattr(request, "url", None)
-                if not req_url and hasattr(request, "get_full_url"):
-                    req_url = request.get_full_url()
-                if req_url and isinstance(req_url, str):
-                    validate_url(req_url, resolve_dns=True)
-                return orig_send(self, request, *args, **kwargs)
+        UrllibRH._send = _safe_urllib_send  # type: ignore[method-assign]
 
-            setattr(UrllibHandler, send_attr, _safe_urllib_send)
-    except (ImportError, AttributeError):
-        pass
+    if not hasattr(ytdlp_helper, "create_connection"):
+        raise RuntimeError("yt-dlp _helper.create_connection hook point is missing")
+    ytdlp_helper.create_connection = safe_create_connection  # type: ignore[attr-defined]
+
+    if not hasattr(ytdlp_urllib, "create_connection") or not hasattr(
+        ytdlp_urllib, "_create_http_connection"
+    ):
+        raise RuntimeError("yt-dlp _urllib connection factory hook point is missing")
+    ytdlp_urllib.create_connection = safe_create_connection  # type: ignore[attr-defined]
+    if not hasattr(ytdlp_urllib, "_orig_create_http_connection"):
+        orig_create_http = ytdlp_urllib._create_http_connection
+        ytdlp_urllib._orig_create_http_connection = orig_create_http  # type: ignore[attr-defined]
+
+        def _safe_create_http(
+            http_class: Any, source_address: Any, *args: Any, **kwargs: Any
+        ) -> Any:
+            hc = orig_create_http(http_class, source_address, *args, **kwargs)
+            if hasattr(hc, "_create_connection"):
+                hc._create_connection = safe_create_connection
+            return hc
+
+        ytdlp_urllib._create_http_connection = _safe_create_http  # type: ignore[attr-defined]
+
+    if not hasattr(RequestsRH, "_send"):
+        raise RuntimeError("yt-dlp RequestsRH._send hook point is missing")
+    if not hasattr(RequestsRH, "_orig_send"):
+        orig_requests_send = RequestsRH._send
+        RequestsRH._orig_send = orig_requests_send  # type: ignore[attr-defined]
+
+        def _safe_requests_send(self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
+            req_url = _extract_request_url(request)
+            try:
+                if not req_url:
+                    raise InvalidURLException("URL must be a non-empty string.")
+                validate_url(req_url, resolve_dns=True)
+                return orig_requests_send(self, request, *args, **kwargs)
+            except (SSRFSecurityException, InvalidURLException) as exc:
+                _raise_for_director(exc)
+
+        RequestsRH._send = _safe_requests_send  # type: ignore[method-assign]
+
+    if not hasattr(RequestsSession, "rebuild_method"):
+        raise RuntimeError("yt-dlp RequestsSession.rebuild_method hook point is missing")
+    if not hasattr(RequestsSession, "_orig_rebuild_method"):
+        orig_rebuild_method = RequestsSession.rebuild_method
+        RequestsSession._orig_rebuild_method = orig_rebuild_method  # type: ignore[attr-defined]
+
+        def _safe_rebuild_method(
+            self: Any, prepared_request: Any, response: Any, *args: Any, **kwargs: Any
+        ) -> Any:
+            result = orig_rebuild_method(self, prepared_request, response, *args, **kwargs)
+            current_url = getattr(response, "url", None) or ""
+            target_url = getattr(prepared_request, "url", None)
+            try:
+                if not target_url or not isinstance(target_url, str):
+                    raise InvalidURLException("Redirect destination URL is empty.")
+                validate_redirect(current_url, target_url)
+            except (SSRFSecurityException, InvalidURLException) as exc:
+                _raise_for_director(exc)
+            return result
+
+        RequestsSession.rebuild_method = _safe_rebuild_method  # type: ignore[method-assign]
+
+    def _pin_safe_pool_classes(manager: Any) -> None:
+        if hasattr(manager, "pool_classes_by_scheme"):
+            manager.pool_classes_by_scheme = {
+                "http": _SafeUrllib3HTTPConnectionPool,
+                "https": _SafeUrllib3HTTPSConnectionPool,
+            }
+
+    if not hasattr(RequestsHTTPAdapter, "init_poolmanager"):
+        raise RuntimeError("yt-dlp RequestsHTTPAdapter.init_poolmanager hook point is missing")
+    if not hasattr(RequestsHTTPAdapter, "_orig_init_poolmanager"):
+        orig_init_poolmanager = RequestsHTTPAdapter.init_poolmanager
+        RequestsHTTPAdapter._orig_init_poolmanager = (  # type: ignore[attr-defined]
+            orig_init_poolmanager
+        )
+
+        def _safe_init_poolmanager(self: Any, *args: Any, **kwargs: Any) -> Any:
+            res = orig_init_poolmanager(self, *args, **kwargs)
+            _pin_safe_pool_classes(self.poolmanager)
+            return res
+
+        RequestsHTTPAdapter.init_poolmanager = _safe_init_poolmanager  # type: ignore[method-assign]
+
+    if not hasattr(RequestsHTTPAdapter, "proxy_manager_for"):
+        raise RuntimeError("yt-dlp RequestsHTTPAdapter.proxy_manager_for hook point is missing")
+    if not hasattr(RequestsHTTPAdapter, "_orig_proxy_manager_for"):
+        orig_proxy_manager_for = RequestsHTTPAdapter.proxy_manager_for
+        RequestsHTTPAdapter._orig_proxy_manager_for = (  # type: ignore[attr-defined]
+            orig_proxy_manager_for
+        )
+
+        def _safe_proxy_manager_for(self: Any, proxy: str, **proxy_kwargs: Any) -> Any:
+            manager = orig_proxy_manager_for(self, proxy, **proxy_kwargs)
+            _pin_safe_pool_classes(manager)
+            return manager
+
+        RequestsHTTPAdapter.proxy_manager_for = _safe_proxy_manager_for  # type: ignore[method-assign]
+
+    if not hasattr(ytdlp_requests, "create_connection"):
+        raise RuntimeError("yt-dlp _requests.create_connection hook point is missing")
+    ytdlp_requests.create_connection = safe_create_connection  # type: ignore[attr-defined]
+
+    if not hasattr(FFmpegFD, "_call_downloader"):
+        raise RuntimeError("yt-dlp FFmpegFD._call_downloader hook point is missing")
+    if not hasattr(FFmpegFD, "_orig_call_downloader"):
+        orig_ffmpeg_call = FFmpegFD._call_downloader
+        FFmpegFD._orig_call_downloader = orig_ffmpeg_call  # type: ignore[attr-defined]
+
+        def _safe_ffmpeg_call_downloader(
+            self: Any, tmpfilename: str, info_dict: dict[str, Any]
+        ) -> Any:
+            selected_formats = info_dict.get("requested_formats") or [info_dict]
+            for fmt in selected_formats:
+                fmt_url = fmt.get("url")
+                _validate_ffmpeg_fd_input(fmt_url)
+            for frag in info_dict.get("fragments") or []:
+                frag_url = frag.get("url") if isinstance(frag, dict) else None
+                if frag_url is not None:
+                    _validate_ffmpeg_fd_input(frag_url)
+            return orig_ffmpeg_call(self, tmpfilename, info_dict)
+
+        FFmpegFD._call_downloader = _safe_ffmpeg_call_downloader  # type: ignore[method-assign]
 
 
 class DownloadCancelledException(Exception):
@@ -110,6 +394,7 @@ def build_ydl_options(
     progress_callback: Callable[[ProgressEvent], None] | None = None,
     cancel_event: threading.Event | None = None,
     profile: DownloadProfile | str | None = None,
+    quality: str | None = None,
 ) -> dict[str, Any]:
     """Assembles safe, deterministic yt-dlp options.
 
@@ -180,14 +465,29 @@ def build_ydl_options(
             )
             progress_callback(event)
 
+    format_norm = format_str.strip().lower()
+    quality_norm = (
+        quality.strip().lower() if isinstance(quality, str) and quality.strip() else None
+    )
+
     prof_enum: DownloadProfile | None = None
     if isinstance(profile, DownloadProfile):
         prof_enum = profile
     elif isinstance(profile, str):
-        try:
-            prof_enum = DownloadProfile(profile.strip().lower())
-        except ValueError:
-            prof_enum = None
+        val = profile.strip().lower()
+        if val and val != "custom":
+            try:
+                prof_enum = DownloadProfile(val)
+            except ValueError as exc:
+                raise ValueError(f"Unsupported download profile: {profile!r}") from exc
+
+    # Explicit non-default formats or custom bitrates must never be
+    # silently overridden by the default STANDARD profile.
+    if prof_enum == DownloadProfile.STANDARD and (
+        format_norm not in ("", "mp3_320", "mp3")
+        or quality_norm in ("128", "192", "256", "v0", "0")
+    ):
+        prof_enum = None
 
     # Format selection and postprocessors
     postprocessors: list[dict[str, Any]] = []
@@ -204,6 +504,10 @@ def build_ydl_options(
     merge_output_format: str | None = None
 
     if prof_enum == DownloadProfile.AUDIOPHILE:
+        if format_norm not in ("", "mp3_320", "mp3", "flac", "flac_auto"):
+            raise ValueError(
+                f"Format '{format_str}' is incompatible with profile 'audiophile'."
+            )
         format_selector = "bestaudio/best"
         postprocessors.append(
             {
@@ -221,6 +525,10 @@ def build_ydl_options(
             }
         )
     elif prof_enum == DownloadProfile.SPACE_SAVER:
+        if format_norm not in ("", "mp3_320", "mp3", "m4a", "native_m4a"):
+            raise ValueError(
+                f"Format '{format_str}' is incompatible with profile 'space_saver'."
+            )
         format_selector = "bestaudio[ext=m4a]/bestaudio[acodec=aac]/bestaudio/best"
         postprocessors.append(
             {
@@ -230,50 +538,78 @@ def build_ydl_options(
             }
         )
     elif prof_enum == DownloadProfile.RAW_VIDEO:
+        if format_norm not in ("", "mp3_320", "mp3", "mp4"):
+            raise ValueError(
+                f"Format '{format_str}' is incompatible with profile 'raw_video'."
+            )
         format_selector = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
         merge_output_format = "mp4"
     else:
-        # Fallback to target_format string inspection for backward compatibility
+        # Strict validation across all 7 codecs and selectable bitrates (M19/M20)
+        base_codec, norm_q, _ = parse_and_validate_audio_target(target_format, quality)
         format_selector = "bestaudio/best"
-        if "mp3" in format_str:
-            quality = "256" if "256" in format_str else ("0" if "vbr" in format_str else "320")
+        if base_codec == "mp3":
+            pp_quality = "0" if norm_q == "v0" else norm_q
             postprocessors.append(
                 {
                     "key": "FFmpegExtractAudio",
                     "preferredcodec": "mp3",
-                    "preferredquality": quality,
+                    "preferredquality": pp_quality,
                 }
             )
-        elif "flac" in format_str:
+        elif base_codec == "flac":
             postprocessors.append(
                 {
                     "key": "FFmpegExtractAudio",
                     "preferredcodec": "flac",
                 }
             )
-        elif "opus" in format_str or "native_opus" in format_str:
-            format_selector = "bestaudio[ext=webm]/bestaudio[acodec=opus]/bestaudio"
-            postprocessors.append(
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "opus",
-                }
-            )
-        elif "m4a" in format_str or "native_m4a" in format_str:
-            format_selector = "bestaudio[ext=m4a]/bestaudio[acodec=aac]/bestaudio"
-            postprocessors.append(
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "m4a",
-                }
-            )
-        elif "wav" in format_str:
+        elif base_codec == "wav":
             postprocessors.append(
                 {
                     "key": "FFmpegExtractAudio",
                     "preferredcodec": "wav",
                 }
             )
+        elif base_codec == "opus":
+            format_selector = "bestaudio[acodec=opus]/bestaudio[ext=webm]/bestaudio/best"
+            opus_pp: dict[str, Any] = {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "opus",
+            }
+            if norm_q.isdigit():
+                opus_pp["preferredquality"] = norm_q
+            postprocessors.append(opus_pp)
+        elif base_codec == "m4a":
+            format_selector = "bestaudio[ext=m4a]/bestaudio[acodec=aac]/bestaudio/best"
+            m4a_pp: dict[str, Any] = {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "m4a",
+            }
+            if norm_q.isdigit():
+                m4a_pp["preferredquality"] = norm_q
+            postprocessors.append(m4a_pp)
+        elif base_codec == "aac":
+            format_selector = "bestaudio[acodec=aac]/bestaudio[ext=m4a]/bestaudio/best"
+            aac_pp: dict[str, Any] = {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "aac",
+            }
+            if norm_q.isdigit():
+                aac_pp["preferredquality"] = norm_q
+            postprocessors.append(aac_pp)
+        elif base_codec == "ogg":
+            format_selector = "bestaudio[acodec=vorbis]/bestaudio[ext=ogg]/bestaudio/best"
+            ogg_pp: dict[str, Any] = {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "vorbis",
+            }
+            if norm_q.isdigit():
+                ogg_pp["preferredquality"] = norm_q
+            postprocessors.append(ogg_pp)
+        elif base_codec == "mp4":
+            format_selector = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
+            merge_output_format = "mp4"
 
     opts: dict[str, Any] = {
         "format": format_selector,
@@ -284,6 +620,8 @@ def build_ydl_options(
         "playlistend": settings.MAX_PLAYLIST_ITEMS if is_playlist else None,
         "socket_timeout": settings.SOCKET_TIMEOUT,
         "allowed_protocols": ["http", "https"],
+        "hls_prefer_native": True,
+        "external_downloader": "native",
         "ignoreerrors": is_playlist,  # Skip failed tracks in a playlist without aborting whole job
         "quiet": True,
         "no_warnings": True,
@@ -301,6 +639,18 @@ def build_ydl_options(
         else:
             opts["playlist_items"] = ",".join(str(i) for i in selected_indices)
 
+    # Optional outbound proxy and cookies configuration (INF-01)
+    if settings.YTDLP_PROXY:
+        opts["proxy"] = settings.YTDLP_PROXY
+
+    if settings.YTDLP_COOKIES_PATH:
+        cookie_path = Path(settings.YTDLP_COOKIES_PATH)
+        if not cookie_path.exists() or not cookie_path.is_file():
+            raise FileNotFoundError(
+                f"Configured YTDLP_COOKIES_PATH file not found: {cookie_path}"
+            )
+        opts["cookiefile"] = str(cookie_path)
+
     return opts
 
 
@@ -314,6 +664,7 @@ def execute_download(
     progress_callback: Callable[[ProgressEvent], None] | None = None,
     cancel_event: threading.Event | None = None,
     profile: DownloadProfile | str | None = None,
+    quality: str | None = None,
 ) -> dict[str, Any]:
     """Executes media extraction and download within an isolated scratchpad.
 
@@ -334,6 +685,7 @@ def execute_download(
         progress_callback=progress_callback,
         cancel_event=cancel_event,
         profile=profile,
+        quality=quality,
     )
 
     with yt_dlp.YoutubeDL(opts) as ydl:
@@ -344,14 +696,28 @@ def execute_download(
 def extract_media_info(url: str, is_playlist: bool = False) -> dict[str, Any]:
     """Extracts media metadata without downloading streams."""
     install_ssrf_redirect_protection()
-    opts = {
+    opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
-        "extract_flat": "in_playlist" if is_playlist else True,
+        "extract_flat": "in_playlist",
         "skip_download": True,
         "playlistend": settings.MAX_PLAYLIST_ITEMS,
         "socket_timeout": settings.SOCKET_TIMEOUT,
         "allowed_protocols": ["http", "https"],
+        "hls_prefer_native": True,
+        "external_downloader": "native",
     }
+    # Optional outbound proxy and cookies configuration (INF-01)
+    if settings.YTDLP_PROXY:
+        opts["proxy"] = settings.YTDLP_PROXY
+
+    if settings.YTDLP_COOKIES_PATH:
+        cookie_path = Path(settings.YTDLP_COOKIES_PATH)
+        if not cookie_path.exists() or not cookie_path.is_file():
+            raise FileNotFoundError(
+                f"Configured YTDLP_COOKIES_PATH file not found: {cookie_path}"
+            )
+        opts["cookiefile"] = str(cookie_path)
+
     with yt_dlp.YoutubeDL(opts) as ydl:
         return ydl.extract_info(url, download=False) or {}
