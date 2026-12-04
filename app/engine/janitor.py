@@ -5,11 +5,13 @@ and purges expired downloads via background TTL garbage collection.
 """
 
 import logging
+import os
 import shutil
 import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from app.core.config import settings
 from app.db.repository import get_expired_jobs, mark_job_expired
@@ -31,14 +33,48 @@ def get_job_completed_dir(job_id: str) -> Path:
     return completed_dir
 
 
+def _handle_remove_readonly(func: Any, path: str, exc_info: Any) -> None:
+    """Error handler for shutil.rmtree to remove read-only attributes on Windows."""
+    import stat
+
+    try:
+        os.chmod(path, stat.S_IWRITE)
+        func(path)
+    except OSError as chmod_err:
+        logger.debug("Failed to reset read-only flag or remove '%s': %s", path, chmod_err)
+
+
+def safe_rmtree(dir_path: Path, max_retries: int = 3) -> bool:
+    """Recursively removes a directory with Windows read-only and lock-release retries."""
+    if not dir_path.exists():
+        return True
+
+    for attempt in range(max_retries):
+        try:
+            shutil.rmtree(dir_path, onerror=_handle_remove_readonly)
+            return not dir_path.exists()
+        except OSError:
+            if attempt < max_retries - 1:
+                time.sleep(0.05 * (attempt + 1))
+            else:
+                try:
+                    shutil.rmtree(dir_path, ignore_errors=True)
+                except OSError as cleanup_err:
+                    logger.debug(
+                        "Fallback safe_rmtree cleanup warning on '%s': %s", dir_path, cleanup_err
+                    )
+    return not dir_path.exists()
+
+
 def cleanup_job_temp_dir(job_id: str) -> bool:
     """Safely and recursively removes a job's temporary scratch directory."""
     temp_dir = settings.TEMP_DIR / job_id
     if temp_dir.exists():
         try:
-            shutil.rmtree(temp_dir, ignore_errors=True)
-            logger.debug("Cleaned up temp directory for job '%s': %s", job_id, temp_dir)
-            return True
+            success = safe_rmtree(temp_dir)
+            if success:
+                logger.debug("Cleaned up temp directory for job '%s': %s", job_id, temp_dir)
+            return success
         except Exception as e:
             logger.warning("Error removing temp directory for job '%s': %s", job_id, e)
             return False
@@ -50,9 +86,12 @@ def cleanup_job_completed_dir(job_id: str) -> bool:
     completed_dir = settings.COMPLETED_DIR / job_id
     if completed_dir.exists():
         try:
-            shutil.rmtree(completed_dir, ignore_errors=True)
-            logger.info("Cleaned up completed directory for job '%s': %s", job_id, completed_dir)
-            return True
+            success = safe_rmtree(completed_dir)
+            if success:
+                logger.info(
+                    "Cleaned up completed directory for job '%s': %s", job_id, completed_dir
+                )
+            return success
         except Exception as e:
             logger.warning("Error removing completed directory for job '%s': %s", job_id, e)
             return False
@@ -94,7 +133,8 @@ def check_disk_space(target_path: Path | None = None, min_free_mb: int | None = 
 def run_janitor_cleanup() -> int:
     """Executes a complete cleanup cycle for expired downloads and orphan temporary files.
 
-    Performs filesystem deletions outside database transaction blocks.
+    Synchronizes with JobManager active worker registry to prevent deleting workspaces
+    while background download/transcode workers hold open file handles.
 
     Returns:
         Number of expired jobs/directories purged.
@@ -104,20 +144,31 @@ def run_janitor_cleanup() -> int:
     active_job_ids: set[str] = set()
     expired_jobs: list[dict[str, str]] = []
 
-    # 1. Query expired jobs and active job IDs from database (Read-only context)
+    # 1. Query active and expired jobs from DB + in-memory JobManager registry
     try:
         from app.db.database import get_db_read
         from app.db.repository import get_active_job_ids
+        from app.services.job_manager import job_manager
 
         with get_db_read() as conn:
-            active_job_ids = get_active_job_ids(conn)
+            db_active_ids = get_active_job_ids(conn)
             expired_jobs = get_expired_jobs(conn, before_iso=now_iso)
+
+        mem_active_ids = job_manager.get_running_job_ids()
+        active_job_ids = db_active_ids | mem_active_ids
     except Exception as e:
         logger.error("Janitor database scan encountered an error: %s", e)
 
-    # 2. Perform filesystem deletions OUTSIDE database transaction blocks
+    # 2. Perform filesystem deletions strictly for inactive expired jobs
     for job in expired_jobs:
         job_id = job["id"]
+        # HARD INVARIANT (CONC-01): Never delete workspace while worker thread is active
+        if job_id in active_job_ids:
+            logger.debug(
+                "Skipping Janitor purge for active/cancelling job '%s'", job_id
+            )
+            continue
+
         cleanup_job_completed_dir(job_id)
         cleanup_job_temp_dir(job_id)
 
@@ -136,32 +187,32 @@ def run_janitor_cleanup() -> int:
         except Exception as e:
             logger.error("Failed to mark job '%s' as expired in database: %s", job_id, e)
 
-    # 2. Purge orphaned scratch folders in data/temp older than 30 minutes (excluding active jobs)
+    # 3. Purge orphaned scratch folders in data/temp older than 30 minutes (excluding active jobs)
     now_ts = time.time()
     temp_cutoff_ts = now_ts - 1800  # 30 minutes
     if settings.TEMP_DIR.exists():
         for item in settings.TEMP_DIR.iterdir():
             if item.is_dir():
                 if item.name in active_job_ids:
-                    continue  # Strictly protect actively running jobs
+                    continue  # Strictly protect active worker workspaces
                 try:
                     if item.stat().st_mtime < temp_cutoff_ts:
-                        shutil.rmtree(item, ignore_errors=True)
+                        safe_rmtree(item)
                         logger.info("Janitor purged orphaned temp folder: %s", item)
                         purged_count += 1
                 except Exception as e:
                     logger.debug("Could not inspect/remove temp folder '%s': %s", item, e)
 
-    # 3. Purge orphaned completed folders older than TTL (excluding active jobs)
+    # 4. Purge orphaned completed folders older than TTL (excluding active jobs)
     completed_cutoff_ts = now_ts - (settings.JOB_TTL_MINUTES * 60)
     if settings.COMPLETED_DIR.exists():
         for item in settings.COMPLETED_DIR.iterdir():
             if item.is_dir():
                 if item.name in active_job_ids:
-                    continue  # Strictly protect actively running jobs
+                    continue  # Strictly protect active worker workspaces
                 try:
                     if item.stat().st_mtime < completed_cutoff_ts:
-                        shutil.rmtree(item, ignore_errors=True)
+                        safe_rmtree(item)
                         logger.info("Janitor purged orphaned completed folder: %s", item)
                         purged_count += 1
                 except Exception as e:
