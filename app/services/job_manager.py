@@ -5,9 +5,12 @@ SQLite, enforces cooperative cancellation tokens, manages retries, enforces quot
 and broadcasts progress events.
 """
 
+import errno
 import logging
 import re
 import shutil
+import sqlite3
+import subprocess
 import threading
 import time
 import uuid
@@ -19,10 +22,12 @@ from typing import Any
 
 from app.core.config import settings
 from app.core.constants import (
+    MEDIA_EXTENSIONS,
     PROFILE_TAXONOMY,
     AudioFormat,
     DownloadProfile,
     JobStatus,
+    parse_and_validate_audio_target,
 )
 from app.core.security import (
     InvalidURLException,
@@ -39,7 +44,8 @@ from app.db.repository import (
     update_track_status,
 )
 from app.engine.archive_packager import create_playlist_zip
-from app.engine.audio_tagger import tag_audio_file
+from app.engine.audio_tagger import convert_audio, tag_audio_file
+from app.engine.ffmpeg_locator import get_ffmpeg_path
 from app.engine.janitor import (
     check_disk_space,
     cleanup_job_completed_dir,
@@ -71,6 +77,88 @@ class PlaylistQuotaExceededException(Exception):
 
 class RateLimitExceededException(Exception):
     """Raised when a client identity breaches submission rate limits."""
+
+
+class InvalidFormatException(ValueError):
+    """Raised when target audio format, bitrate, or profile pairing is invalid."""
+
+
+DISK_FULL_ERRNOS = {
+    errno.ENOSPC,  # 28: No space left on device
+}
+if hasattr(errno, "EDQUOT"):
+    DISK_FULL_ERRNOS.add(errno.EDQUOT)  # 122: Disk quota exceeded
+if hasattr(errno, "EFBIG"):
+    DISK_FULL_ERRNOS.add(errno.EFBIG)  # 27: File too large
+
+# Windows error codes: ERROR_DISK_FULL = 112, HANDLE_DISK_FULL = 39, FILE_SYSTEM_LIMITATION = 665
+DISK_FULL_WINERRORS = {112, 39, 665}
+
+DISK_FULL_MESSAGE_PATTERNS = (
+    "no space left on device",
+    "not enough space on the disk",
+    "there is not enough space on the disk",
+    "disk is full",
+    "disk full",
+    "database or disk is full",
+    "space limit exceeded",
+    "storage threshold breached",
+    "storage limit exceeded",
+)
+
+
+def is_disk_full_error(exc: BaseException | None) -> bool:
+    """Recursively checks if an exception or its causes indicate disk full or quota exhaustion.
+
+    Distinguishes genuine storage exhaustion from ordinary transient errors, database locks,
+    network dropouts, and unrelated I/O failures.
+    """
+    if exc is None:
+        return False
+
+    visited: set[int] = set()
+    current: BaseException | None = exc
+
+    while current is not None and id(current) not in visited:
+        visited.add(id(current))
+
+        # 1. Custom Sonora Storage Exceptions
+        if isinstance(current, StorageLimitExceededException):
+            return True
+
+        # 2. Direct OSError with standard errno or winerror
+        if isinstance(current, OSError):
+            if current.errno in DISK_FULL_ERRNOS:
+                return True
+            winerror = getattr(current, "winerror", None)
+            if winerror in DISK_FULL_WINERRORS:
+                return True
+
+        # 3. SQLite disk-full error codes (SQLITE_FULL = 13)
+        if isinstance(current, sqlite3.OperationalError | sqlite3.DatabaseError):
+            sqlite_code = getattr(current, "sqlite_errorcode", None)
+            if sqlite_code == 13 or getattr(current, "sqlite_errorname", None) == "SQLITE_FULL":
+                return True
+            err_str = str(current).lower()
+            if "database or disk is full" in err_str or "disk is full" in err_str:
+                return True
+
+        # 4. Message inspection for wrapped subprocess / tool errors (FFmpeg, yt-dlp, zipfile)
+        msg = str(current).lower()
+        if any(pattern in msg for pattern in DISK_FULL_MESSAGE_PATTERNS):
+            if "database is locked" not in msg and "locked" not in msg:
+                return True
+
+        # 5. Handle ExceptionGroup (Python 3.11+)
+        if hasattr(current, "exceptions"):
+            for sub_exc in current.exceptions:
+                if is_disk_full_error(sub_exc):
+                    return True
+
+        # Walk causal chain
+        current = current.__cause__ or current.__context__
+
+    return False
 
 
 class RateLimiter:
@@ -117,6 +205,12 @@ class RateLimiter:
                 self._prune_expired_locked(cutoff)
                 self._last_prune_time = now
 
+    def reset(self) -> None:
+        """Clears all tracked client request histories (used for test isolation)."""
+        with self._lock:
+            self._history.clear()
+            self._last_prune_time = time.time()
+
     def is_allowed(self, client_id: str | None) -> bool:
         if not client_id:
             return True
@@ -138,14 +232,17 @@ class RateLimiter:
                 return False
             valid_timestamps.append(now)
             self._history[client_id] = valid_timestamps
+            if len(self._history) > self.max_tracked_clients:
+                self._prune_expired_locked(cutoff)
             return True
 
 
 class JobContext:
     """Thread-safe context tracking an active background job."""
 
-    def __init__(self, job_id: str) -> None:
+    def __init__(self, job_id: str, request_id: str | None = None) -> None:
         self.job_id = job_id
+        self.request_id = request_id
         self.cancel_event = threading.Event()
         self.future: Future[Any] | None = None
         self.listeners: list[Callable[[ProgressEvent], None]] = []
@@ -229,6 +326,140 @@ class JobManager:
             logger.error("Failed to query orphaned startup jobs: %s", e)
         return reconciled_count
 
+    _FORMAT_DEFAULT_QUALITY: dict[str, str] = {
+        "mp3_320": "320",
+        "mp3": "320",
+        "mp3_256": "256",
+        "mp3_vbr": "v0",
+        "flac": "lossless",
+        "m4a": "best",
+        "native_m4a": "best",
+        "opus": "best",
+        "native_opus": "best",
+        "wav": "lossless",
+        "mp4": "best",
+    }
+
+    @classmethod
+    def resolve_format_and_profile(
+        cls,
+        target_format: AudioFormat | str | None = None,
+        quality: str | None = None,
+        profile: DownloadProfile | str | None = None,
+    ) -> tuple[str, str, str]:
+        """Resolves validated (profile, format, quality) strings for execution and DB."""
+        fmt_raw: str | None = None
+        if isinstance(target_format, AudioFormat):
+            fmt_raw = target_format.value
+        elif isinstance(target_format, str):
+            fmt_raw = target_format.strip().lower()
+            if not fmt_raw:
+                raise InvalidFormatException("Target format cannot be empty.")
+
+        qual_raw: str | None = None
+        if isinstance(quality, str):
+            qual_raw = quality.strip()
+            if not qual_raw:
+                raise InvalidFormatException("Target quality cannot be empty.")
+        elif quality is not None:
+            qual_raw = str(quality).strip()
+
+        prof_enum: DownloadProfile | None = None
+        if isinstance(profile, DownloadProfile):
+            prof_enum = profile
+        elif isinstance(profile, str):
+            val = profile.strip().lower()
+            if val and val != "custom":
+                try:
+                    prof_enum = DownloadProfile(val)
+                except ValueError as exc:
+                    valid_profiles = ", ".join(p.value for p in DownloadProfile)
+                    raise InvalidFormatException(
+                        f"Unsupported profile '{profile}'. Must be one of: {valid_profiles}."
+                    ) from exc
+
+        # Validate explicit format/quality up front or defer to preset profile semantics
+        is_non_standard_explicit = fmt_raw is not None and (
+            fmt_raw not in ("mp3_320", "mp3")
+            or (qual_raw is not None and qual_raw.lower() in ("128", "192", "256", "v0", "0"))
+        )
+
+        # 1. Explicit non-default format overrides missing/STANDARD/custom profile
+        if prof_enum in (None, DownloadProfile.STANDARD) and is_non_standard_explicit:
+            assert fmt_raw is not None
+            try:
+                base_codec, norm_q, canonical_code = parse_and_validate_audio_target(
+                    fmt_raw, qual_raw
+                )
+            except ValueError as exc:
+                raise InvalidFormatException(str(exc)) from exc
+
+            if canonical_code == "flac":
+                return DownloadProfile.AUDIOPHILE.value, "flac", norm_q
+            if canonical_code == "mp4":
+                return DownloadProfile.RAW_VIDEO.value, "mp4", norm_q
+            if base_codec == "m4a" and norm_q == "128":
+                return DownloadProfile.SPACE_SAVER.value, "m4a", "128"
+            return "custom", canonical_code, norm_q
+
+        # 2. Explicit preset profile (AUDIOPHILE, SPACE_SAVER, RAW_VIDEO, STANDARD)
+        if prof_enum is not None:
+            semantics = PROFILE_TAXONOMY[prof_enum]
+            preset_format = (
+                semantics.audio_format.value
+                if isinstance(semantics.audio_format, AudioFormat)
+                else str(semantics.audio_format)
+            )
+            legacy_compatible = prof_enum == DownloadProfile.AUDIOPHILE and fmt_raw == "flac_auto"
+            allowed_preset_formats: set[str] = {preset_format}
+            if prof_enum == DownloadProfile.SPACE_SAVER:
+                allowed_preset_formats.add("native_m4a")
+            elif prof_enum == DownloadProfile.AUDIOPHILE:
+                allowed_preset_formats.add("flac_auto")
+            elif prof_enum == DownloadProfile.STANDARD:
+                allowed_preset_formats.add("mp3")
+
+            if fmt_raw is not None and fmt_raw not in allowed_preset_formats:
+                raise InvalidFormatException(
+                    f"Format '{fmt_raw}' is incompatible with profile '{prof_enum.value}'."
+                )
+
+            preset_quality = semantics.bitrate_kbps or (
+                "lossless" if preset_format == "flac" else "best"
+            )
+            if qual_raw is not None and not (legacy_compatible and qual_raw.lower() == "auto"):
+                if (
+                    prof_enum == DownloadProfile.SPACE_SAVER
+                    and qual_raw.lower() not in ("128",)
+                ) or (
+                    prof_enum == DownloadProfile.STANDARD
+                    and qual_raw.lower() not in ("320",)
+                ) or (
+                    prof_enum == DownloadProfile.AUDIOPHILE
+                    and qual_raw.lower() not in ("lossless", "best")
+                ) or (
+                    prof_enum == DownloadProfile.RAW_VIDEO
+                    and qual_raw.lower() not in ("best", "lossless", "320")
+                ):
+                    raise InvalidFormatException(
+                        f"Quality '{qual_raw}' is incompatible with profile '{prof_enum.value}'."
+                    )
+
+            if prof_enum == DownloadProfile.STANDARD and fmt_raw in ("mp3", "mp3_320"):
+                preset_format = fmt_raw
+            return prof_enum.value, preset_format, preset_quality
+
+        # 3. Default fallback (no profile given, either omitted format or mp3_320/mp3)
+        final_target = fmt_raw or AudioFormat.MP3_320.value
+        try:
+            _, norm_q, canonical_code = parse_and_validate_audio_target(final_target, qual_raw)
+        except ValueError as exc:
+            raise InvalidFormatException(str(exc)) from exc
+        resolved_profile = (
+            DownloadProfile.STANDARD.value if canonical_code == "mp3_320" else "custom"
+        )
+        return resolved_profile, canonical_code, norm_q
+
     def submit_job(
         self,
         url: str,
@@ -238,21 +469,30 @@ class JobManager:
         selected_indices: list[int] | None = None,
         title: str | None = None,
         client_id: str | None = None,
-        profile: DownloadProfile | str = DownloadProfile.STANDARD,
+        profile: DownloadProfile | str | None = None,
         metadata_overrides: MetadataOverride | None = None,
         track_overrides: dict[int, MetadataOverride] | None = None,
+        session_id: str | None = None,
+        request_id: str | None = None,
     ) -> str:
         """Submits a new download job for execution.
 
         1. Enforces client-level rate limits (if client_id is provided) and job quotas.
         2. Validates URL against deep SSRF rules.
         3. Enforces storage disk thresholds.
-        4. Initializes job and track state in SQLite.
+        4. Initializes job and track state in SQLite with session ownership.
         5. Dispatches task to worker pool with resolved metadata overrides.
 
         Returns:
             job_id: Generated UUID string for tracking.
         """
+        # Validate format/profile pairing before rate limit & external DNS checks (M20)
+        resolved_profile_str, format_str, quality_str = self.resolve_format_and_profile(
+            target_format=target_format,
+            quality=quality,
+            profile=profile,
+        )
+
         # Quota enforcement
         if is_playlist and selected_indices and len(selected_indices) > settings.MAX_PLAYLIST_ITEMS:
             msg = (
@@ -280,42 +520,6 @@ class JobManager:
 
         job_id = str(uuid.uuid4())
 
-        # Resolve profile and semantics
-        if isinstance(profile, DownloadProfile):
-            resolved_profile = profile
-        elif isinstance(profile, str):
-            try:
-                resolved_profile = DownloadProfile(profile.strip().lower())
-            except ValueError:
-                resolved_profile = DownloadProfile.STANDARD
-        else:
-            resolved_profile = DownloadProfile.STANDARD
-
-        # Infer profile from target_format if defaulted and explicit non-standard format was passed
-        if profile == DownloadProfile.STANDARD and target_format is not None:
-            fmt_lower = str(target_format).lower()
-            if "flac" in fmt_lower:
-                resolved_profile = DownloadProfile.AUDIOPHILE
-            elif "mp4" in fmt_lower:
-                resolved_profile = DownloadProfile.RAW_VIDEO
-
-        semantics = PROFILE_TAXONOMY[resolved_profile]
-
-        if resolved_profile != DownloadProfile.STANDARD or target_format is None:
-            format_str = (
-                semantics.audio_format.value
-                if isinstance(semantics.audio_format, AudioFormat)
-                else str(semantics.audio_format)
-            )
-            quality_str = semantics.bitrate_kbps or quality or "320"
-        else:
-            format_str = (
-                target_format.value
-                if isinstance(target_format, AudioFormat)
-                else str(target_format)
-            )
-            quality_str = quality or "320"
-
         expires_at = datetime.now(UTC) + timedelta(minutes=settings.JOB_TTL_MINUTES)
 
         # Determine job title
@@ -325,7 +529,7 @@ class JobManager:
             else (title or "Preparing download...")
         )
 
-        # Step 3: Persist Initial State in SQLite using write lock context manager
+        # Step 3: Persist Initial State in SQLite with session_id
         with get_db_write() as conn:
             create_job(
                 conn=conn,
@@ -333,10 +537,11 @@ class JobManager:
                 url=url,
                 target_format=format_str,
                 quality=quality_str,
-                profile=resolved_profile.value,
+                profile=resolved_profile_str,
                 is_playlist=is_playlist,
                 title=initial_title,
                 expires_at=expires_at,
+                session_id=session_id,
             )
 
         # Save any provided custom artwork into isolated scratchpad
@@ -368,7 +573,7 @@ class JobManager:
                         )
 
         # Step 4: Register Context & Dispatch Worker
-        context = JobContext(job_id)
+        context = JobContext(job_id, request_id=request_id)
         with self._registry_lock:
             self._active_jobs[job_id] = context
 
@@ -381,7 +586,7 @@ class JobManager:
             is_playlist=is_playlist,
             selected_indices=selected_indices,
             context=context,
-            profile=resolved_profile,
+            profile=resolved_profile_str,
             metadata_overrides=metadata_overrides,
             track_overrides=track_overrides,
             global_art_path=global_art_path,
@@ -390,9 +595,10 @@ class JobManager:
         context.future = future
 
         logger.info(
-            "Enqueued job '%s' (profile=%s) for URL: %s",
+            "Enqueued job '%s' (profile=%s, format=%s) for URL: %s",
             job_id,
-            resolved_profile.value,
+            resolved_profile_str,
+            format_str,
             url,
         )
         return job_id
@@ -471,6 +677,16 @@ class JobManager:
         with self._registry_lock:
             return self._active_jobs.get(job_id)
 
+    def get_running_job_ids(self) -> set[str]:
+        """Returns a snapshot of in-memory active job IDs."""
+        with self._registry_lock:
+            return set(self._active_jobs.keys())
+
+    def is_job_active(self, job_id: str) -> bool:
+        """Checks if a job is currently active in memory."""
+        with self._registry_lock:
+            return job_id in self._active_jobs
+
     def _run_job_with_retries(
         self,
         job_id: str,
@@ -480,7 +696,7 @@ class JobManager:
         is_playlist: bool,
         selected_indices: list[int] | None,
         context: JobContext,
-        profile: DownloadProfile | str = DownloadProfile.STANDARD,
+        profile: DownloadProfile | str | None = DownloadProfile.STANDARD,
         metadata_overrides: MetadataOverride | None = None,
         track_overrides: dict[int, MetadataOverride] | None = None,
         global_art_path: Path | None = None,
@@ -490,80 +706,114 @@ class JobManager:
         max_retries = 3
         backoff_base_sec = settings.RETRY_BACKOFF_BASE_SECONDS
 
-        for attempt in range(1, max_retries + 1):
-            if context.cancel_event.is_set():
-                logger.info("Job '%s' cancelled prior to attempt %d.", job_id, attempt)
-                self._record_final_state(job_id, JobStatus.CANCELLED, "Job was cancelled by user.")
-                return
+        token = None
+        if context.request_id:
+            from app.core.logging import reset_request_id, set_request_id
 
-            try:
-                self._execute_job_pipeline(
-                    job_id=job_id,
-                    url=url,
-                    target_format=target_format,
-                    quality=quality,
-                    is_playlist=is_playlist,
-                    selected_indices=selected_indices,
-                    context=context,
-                    profile=profile,
-                    metadata_overrides=metadata_overrides,
-                    track_overrides=track_overrides,
-                    global_art_path=global_art_path,
-                    track_art_paths=track_art_paths,
-                )
-                # Succeeded
-                return
+            token = set_request_id(context.request_id)
 
-            except DownloadCancelledException:
-                logger.info("Job '%s' terminated via cooperative cancellation.", job_id)
-                self._record_final_state(job_id, JobStatus.CANCELLED, "Job was cancelled by user.")
-                return
-
-            except (SSRFSecurityException, InvalidURLException) as sec_err:
-                # Permanent security violations are NEVER retried
-                logger.error("Permanent security failure in job '%s': %s", job_id, sec_err)
-                self._record_final_state(
-                    job_id, JobStatus.FAILED, f"Security violation: {sec_err}"
-                )
-                return
-
-            except Exception as exc:
+        try:
+            for attempt in range(1, max_retries + 1):
                 if context.cancel_event.is_set():
-                    logger.info("Job '%s' interrupted by cancellation: %s", job_id, exc)
+                    logger.info("Job '%s' cancelled prior to attempt %d.", job_id, attempt)
                     self._record_final_state(
                         job_id, JobStatus.CANCELLED, "Job was cancelled by user."
                     )
                     return
 
-                logger.error(
-                    "Job '%s' attempt %d/%d failed with error: %s",
-                    job_id,
-                    attempt,
-                    max_retries,
-                    exc,
-                    exc_info=True,
-                )
-                if attempt == max_retries:
-                    logger.error("Job '%s' exhausted all %d retry attempts.", job_id, max_retries)
-                    # Include error summary while stripping internal local filesystem paths
-                    raw_err = str(exc)
-                    clean_err = re.sub(r"[A-Za-z]:\\[^\s]+", "[path]", raw_err)
-                    safe_error = f"Download failed after {max_retries} attempts: {clean_err}"
+                try:
+                    self._execute_job_pipeline(
+                        job_id=job_id,
+                        url=url,
+                        target_format=target_format,
+                        quality=quality,
+                        is_playlist=is_playlist,
+                        selected_indices=selected_indices,
+                        context=context,
+                        profile=profile,
+                        metadata_overrides=metadata_overrides,
+                        track_overrides=track_overrides,
+                        global_art_path=global_art_path,
+                        track_art_paths=track_art_paths,
+                    )
+                    # Succeeded
+                    return
+
+                except DownloadCancelledException:
+                    logger.info("Job '%s' terminated via cooperative cancellation.", job_id)
                     self._record_final_state(
+                        job_id, JobStatus.CANCELLED, "Job was cancelled by user."
+                    )
+                    return
+
+                except (SSRFSecurityException, InvalidURLException) as sec_err:
+                    # Permanent security violations are NEVER retried
+                    logger.error("Permanent security failure in job '%s': %s", job_id, sec_err)
+                    self._record_final_state(
+                        job_id, JobStatus.FAILED, f"Security violation: {sec_err}"
+                    )
+                    return
+
+                except Exception as exc:
+                    if context.cancel_event.is_set():
+                        logger.info("Job '%s' interrupted by cancellation: %s", job_id, exc)
+                        self._record_final_state(
+                            job_id, JobStatus.CANCELLED, "Job was cancelled by user."
+                        )
+                        return
+
+                    # Permanent storage/disk exhaustion: NEVER retry (REL-01)
+                    if is_disk_full_error(exc):
+                        logger.critical(
+                            "Job '%s' failed due to storage/disk-full exhaustion (attempt %d/%d). "
+                            "Aborting retries to prevent worker thrashing: %s",
+                            job_id,
+                            attempt,
+                            max_retries,
+                            exc,
+                        )
+                        safe_error = "Download failed because there is not enough storage space."
+                        self._record_final_state(
+                            job_id,
+                            JobStatus.FAILED,
+                            safe_error,
+                        )
+                        return
+
+                    logger.error(
+                        "Job '%s' attempt %d/%d failed with error: %s",
                         job_id,
-                        JobStatus.FAILED,
-                        safe_error,
+                        attempt,
+                        max_retries,
+                        exc,
+                        exc_info=True,
                     )
-                    return
+                    if attempt == max_retries:
+                        logger.error(
+                            "Job '%s' exhausted all %d retry attempts.", job_id, max_retries
+                        )
+                        # Include error summary while stripping internal local filesystem paths
+                        raw_err = str(exc)
+                        clean_err = re.sub(r"[A-Za-z]:\\[^\s]+", "[path]", raw_err)
+                        safe_error = f"Download failed after {max_retries} attempts: {clean_err}"
+                        self._record_final_state(
+                            job_id,
+                            JobStatus.FAILED,
+                            safe_error,
+                        )
+                        return
 
-                # Bounded backoff with immediate cancellation interruption (HIGH-06)
-                sleep_duration = backoff_base_sec * (2 ** (attempt - 1))
-                if context.cancel_event.wait(timeout=sleep_duration):
-                    logger.info("Job '%s' cancelled during retry backoff.", job_id)
-                    self._record_final_state(
-                        job_id, JobStatus.CANCELLED, "Job was cancelled by user."
-                    )
-                    return
+                    # Bounded backoff with immediate cancellation interruption (HIGH-06)
+                    sleep_duration = backoff_base_sec * (2 ** (attempt - 1))
+                    if context.cancel_event.wait(timeout=sleep_duration):
+                        logger.info("Job '%s' cancelled during retry backoff.", job_id)
+                        self._record_final_state(
+                            job_id, JobStatus.CANCELLED, "Job was cancelled by user."
+                        )
+                        return
+        finally:
+            if token is not None:
+                reset_request_id(token)
 
     def _execute_job_pipeline(
         self,
@@ -574,7 +824,7 @@ class JobManager:
         is_playlist: bool,
         selected_indices: list[int] | None,
         context: JobContext,
-        profile: DownloadProfile | str = DownloadProfile.STANDARD,
+        profile: DownloadProfile | str | None = DownloadProfile.STANDARD,
         metadata_overrides: MetadataOverride | None = None,
         track_overrides: dict[int, MetadataOverride] | None = None,
         global_art_path: Path | None = None,
@@ -588,14 +838,25 @@ class JobManager:
         with get_db_write() as conn:
             update_job_status(conn, job_id=job_id, status=JobStatus.DOWNLOADING.value, progress=0)
 
-        # Throttle DB updates from high-frequency yt-dlp progress hooks
-        last_db_update = [0.0]
+        # Bounded SQLite progress write coalescing:
+        # Volatile in-memory progress events are emitted immediately for real-time SSE telemetry.
+        # Durable SQLite writes are coalesced to at most once per 1.5s, >= 5% delta, or >= 99%.
+        last_db_write_time = [0.0]
+        last_db_write_percent = [-1.0]
 
         def _progress_bridge(event: ProgressEvent) -> None:
             context.emit(event)
             now = time.time()
-            if now - last_db_update[0] >= 1.0:  # Update DB at most once per second
-                last_db_update[0] = now
+            percent_delta = abs(event.percent - last_db_write_percent[0])
+            time_delta = now - last_db_write_time[0]
+
+            if (
+                (time_delta >= 1.5 and percent_delta >= 1.0)
+                or percent_delta >= 5.0
+                or event.percent >= 99.0
+            ):
+                last_db_write_time[0] = now
+                last_db_write_percent[0] = event.percent
                 try:
                     with get_db_write() as conn:
                         update_job_status(
@@ -607,7 +868,7 @@ class JobManager:
                             eta=event.eta_seconds,
                         )
                 except Exception as e:
-                    logger.debug("Progress DB update error: %s", e)
+                    logger.debug("Progress DB write coalescing error: %s", e)
 
         # Step 1: Run yt-dlp inside isolated scratchpad
         info = execute_download(
@@ -620,12 +881,19 @@ class JobManager:
             progress_callback=_progress_bridge,
             cancel_event=context.cancel_event,
             profile=profile,
+            quality=quality,
         )
 
         if context.cancel_event.is_set():
             raise DownloadCancelledException("Cancelled after download.")
 
         # Step 2: Media Processing & Metadata Tagging
+        try:
+            with get_db_write() as conn:
+                update_job_status(conn, job_id=job_id, status=JobStatus.TAGGING.value, progress=95)
+        except Exception as e:
+            logger.debug("Tagging state DB update: %s", e)
+
         context.emit(
             ProgressEvent(
                 job_id=job_id,
@@ -647,25 +915,56 @@ class JobManager:
             if default_artwork_path:
                 break
 
-        # Discover media files produced in scratchpad (supporting audio and video formats)
-        media_extensions = {
-            ".mp3",
-            ".m4a",
-            ".opus",
-            ".flac",
-            ".wav",
-            ".mp4",
-            ".mkv",
-            ".webm",
-        }
+        # Discover media files produced in scratchpad using centralized MEDIA_EXTENSIONS (M19)
         downloaded_media_files = [
-            f for f in temp_dir.iterdir() if f.is_file() and f.suffix.lower() in media_extensions
+            f for f in temp_dir.iterdir() if f.is_file() and f.suffix.lower() in MEDIA_EXTENSIONS
         ]
 
         if not downloaded_media_files:
             raise FileNotFoundError(
                 f"No media files found in scratchpad '{temp_dir}' after download."
             )
+
+        # Ensure standalone ADTS .aac output container when 'aac' target was requested
+        if str(target_format).strip().lower() == "aac":
+            aac_files: list[Path] = []
+            ffmpeg_bin = get_ffmpeg_path()
+            for media_file in sorted(downloaded_media_files):
+                if media_file.suffix.lower() == ".aac":
+                    aac_files.append(media_file)
+                    continue
+                target_aac = media_file.with_suffix(".aac")
+                copy_res = subprocess.run(  # noqa: S603
+                    [
+                        ffmpeg_bin,
+                        "-y",
+                        "-nostdin",
+                        "-i",
+                        str(media_file),
+                        "-vn",
+                        "-c:a",
+                        "copy",
+                        "-f",
+                        "adts",
+                        str(target_aac),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    shell=False,
+                    check=False,
+                    timeout=180,
+                )
+                if copy_res.returncode != 0 or not target_aac.exists():
+                    convert_audio(
+                        media_file,
+                        target_aac,
+                        target_format="aac",
+                        quality_kbps=quality,
+                    )
+                if media_file.exists():
+                    media_file.unlink()
+                aac_files.append(target_aac)
+            downloaded_media_files = aac_files
 
         # Process each media file, tag, and move to completed directory
         final_files: list[Path] = []
@@ -790,6 +1089,10 @@ class JobManager:
         # Step 3: Archive packaging (Package ZIP for playlists or multi-file downloads)
         final_delivery_path: Path
         if is_playlist or len(final_files) > 1:
+            if not check_disk_space():
+                raise StorageLimitExceededException(
+                    f"Storage threshold breached before archive packaging for job '{job_id}'."
+                )
             playlist_album = (
                 metadata_overrides.album
                 if metadata_overrides and metadata_overrides.album
@@ -800,6 +1103,8 @@ class JobManager:
                 job_id=job_id,
                 job_completed_dir=completed_dir,
                 playlist_title=zip_title,
+                cancel_event=context.cancel_event,
+                reclaim_source_files=True,
             )
             final_delivery_path = zip_path
             total_size = zip_size
@@ -885,10 +1190,12 @@ class JobManager:
                 )
             )
 
-    def get_job_info(self, job_id: str) -> dict[str, Any] | None:
-        """Retrieves current job status from SQLite database using read-only context."""
+    def get_job_info(
+        self, job_id: str, session_id: str | None = None
+    ) -> dict[str, Any] | None:
+        """Retrieves job status from SQLite, optionally checking session ownership."""
         with get_db_read() as conn:
-            return get_job(conn, job_id)
+            return get_job(conn, job_id, session_id=session_id)
 
     def shutdown(self, wait: bool = True) -> None:
         """Gracefully terminates the worker thread pool."""
