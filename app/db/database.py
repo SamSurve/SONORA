@@ -4,8 +4,11 @@ Configures high-concurrency Write-Ahead-Logging (WAL), foreign key constraints,
 and thread-safe connection handling.
 """
 
+import logging
+import secrets
 import sqlite3
 import threading
+import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
@@ -13,9 +16,11 @@ from pathlib import Path
 from app.core.config import settings
 from app.db import repository
 
+logger = logging.getLogger(__name__)
+
 # Thread-safe registry of database paths whose schemas have been initialized
 _INITIALIZED_DATABASES: set[str] = set()
-_init_lock = threading.Lock()
+_init_lock = threading.RLock()
 
 
 def create_connection(db_path: Path | str | None = None) -> sqlite3.Connection:
@@ -70,6 +75,24 @@ def reset_db_initialization_cache() -> None:
         _INITIALIZED_DATABASES.clear()
 
 
+def is_sqlite_busy_error(exc: BaseException) -> bool:
+    """Checks if an exception indicates transient SQLite lock contention."""
+    if isinstance(exc, sqlite3.OperationalError | sqlite3.DatabaseError):
+        err_msg = str(exc).lower()
+        if (
+            "database is locked" in err_msg
+            or "database table is locked" in err_msg
+            or "busy" in err_msg
+        ):
+            if "disk is full" not in err_msg and "space" not in err_msg:
+                return True
+        code = getattr(exc, "sqlite_errorcode", None)
+        name = getattr(exc, "sqlite_errorname", "")
+        if code == 5 or name == "SQLITE_BUSY":
+            return True
+    return False
+
+
 @contextmanager
 def get_db_read(
     db_path: Path | str | None = None,
@@ -88,21 +111,47 @@ def get_db_read(
 @contextmanager
 def get_db_write(
     db_path: Path | str | None = None,
+    max_retries: int = 5,
 ) -> Generator[sqlite3.Connection, None, None]:
     """Context manager for mutation/write operations acquiring write reservations.
 
-    Executes 'BEGIN IMMEDIATE;' to acquire a reserved write lock at transaction start,
-    preventing read-to-write lock upgrade deadlocks under concurrent execution.
+    Executes 'BEGIN IMMEDIATE;' with bounded exponential backoff retries for transient
+    SQLITE_BUSY contention, preventing lock upgrade deadlocks.
     """
-    conn = create_connection(db_path)
+    conn: sqlite3.Connection | None = None
+    for attempt in range(1, max_retries + 1):
+        try:
+            conn = create_connection(db_path)
+            conn.execute("BEGIN IMMEDIATE;")
+            break
+        except Exception as exc:
+            if conn:
+                try:
+                    conn.close()
+                except sqlite3.Error as close_err:
+                    logger.debug("Ignoring SQLite close error after BEGIN failure: %s", close_err)
+                conn = None
+
+            if is_sqlite_busy_error(exc) and attempt < max_retries:
+                jitter = 0.005 + (secrets.randbelow(150) / 10000.0)
+                backoff = 0.02 * (2 ** (attempt - 1)) + jitter
+                time.sleep(backoff)
+                continue
+            raise
+
+    if conn is None:
+        raise sqlite3.OperationalError("database is locked: failed to acquire write transaction")
+
     try:
-        conn.execute("BEGIN IMMEDIATE;")
         yield conn
         if conn.in_transaction:
             conn.execute("COMMIT;")
     except Exception:
         if conn.in_transaction:
-            conn.execute("ROLLBACK;")
+            try:
+                conn.execute("ROLLBACK;")
+            except sqlite3.Error as rollback_err:
+                logger.debug("Ignoring SQLite rollback error: %s", rollback_err)
         raise
     finally:
         conn.close()
