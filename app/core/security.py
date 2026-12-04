@@ -522,3 +522,148 @@ def extract_client_ip(request: Any, trusted_proxies: list[str] | None = None) ->
     return fallback_peer
 
 
+# ==============================================================================
+# Upload Magic-Byte Verification, SQL LIKE Escaping & HTTP Range Parsing
+# ==============================================================================
+
+UPLOAD_ALLOWED_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".mp3",
+        ".m4a",
+        ".aac",
+        ".flac",
+        ".wav",
+        ".opus",
+        ".ogg",
+        ".mp4",
+        ".mkv",
+        ".webm",
+        ".mov",
+    }
+)
+
+_DISALLOWED_BINARY_PREFIXES: tuple[bytes, ...] = (
+    b"<html",
+    b"<!doctype",
+    b"<script",
+    b"<svg",
+    b"<?xml",
+    b"MZ",
+    b"\x7fELF",
+    b"#!",
+)
+
+
+def validate_upload_magic_bytes(filename: str, header_bytes: bytes) -> str:
+    """Verifies uploaded media extension and leading container magic bytes (M23).
+
+    Returns:
+        Normalized lowercase extension (e.g. '.mp3', '.mp4').
+
+    Raises:
+        InvalidURLException: If extension is disallowed or magic bytes mismatch.
+    """
+    from pathlib import Path
+
+    if not filename or not isinstance(filename, str):
+        raise InvalidURLException("Uploaded filename cannot be empty.")
+
+    ext = Path(filename).suffix.lower()
+    if ext not in UPLOAD_ALLOWED_EXTENSIONS:
+        allowed = ", ".join(sorted(UPLOAD_ALLOWED_EXTENSIONS))
+        raise InvalidURLException(
+            f"Unsupported uploaded media extension '{ext or '(none)'}'. Allowed: {allowed}."
+        )
+
+    if len(header_bytes) < 4:
+        raise InvalidURLException("Uploaded file is empty or truncated.")
+
+    stripped_lower = header_bytes.lstrip().lower()
+    if any(stripped_lower.startswith(prefix.lower()) for prefix in _DISALLOWED_BINARY_PREFIXES):
+        raise InvalidURLException("Uploaded payload matches disallowed executable/markup header.")
+
+    valid = False
+    if ext == ".mp3":
+        valid = header_bytes.startswith(b"ID3") or (
+            header_bytes[0] == 0xFF and (header_bytes[1] & 0xE0) == 0xE0
+        )
+    elif ext in (".m4a", ".mp4", ".mov"):
+        valid = len(header_bytes) >= 12 and header_bytes[4:8] == b"ftyp"
+    elif ext == ".aac":
+        valid = header_bytes.startswith(b"ADIF") or (
+            header_bytes[0] == 0xFF and (header_bytes[1] & 0xF6) == 0xF0
+        )
+    elif ext == ".flac":
+        valid = header_bytes.startswith(b"fLaC")
+    elif ext == ".wav":
+        valid = (
+            len(header_bytes) >= 12
+            and header_bytes[:4] == b"RIFF"
+            and header_bytes[8:12] == b"WAVE"
+        )
+    elif ext == ".ogg":
+        valid = header_bytes.startswith(b"OggS")
+    elif ext == ".opus":
+        valid = header_bytes.startswith(b"OggS") or header_bytes.startswith(b"\x1a\x45\xdf\xa3")
+    elif ext in (".mkv", ".webm"):
+        valid = header_bytes.startswith(b"\x1a\x45\xdf\xa3")
+
+    if not valid:
+        raise InvalidURLException(
+            f"Uploaded file contents do not match declared '{ext}' container signature."
+        )
+    return ext
+
+
+def escape_like_pattern(query: str, escape_char: str = "\\") -> str:
+    """Escapes SQLite LIKE special wildcards (`%`, `_`, and escape_char) safely (M36)."""
+    return (
+        query.replace(escape_char, escape_char * 2)
+        .replace("%", f"{escape_char}%")
+        .replace("_", f"{escape_char}_")
+    )
+
+
+def parse_http_range(range_header: str, file_size: int) -> tuple[int, int]:
+    """Parses a single HTTP byte Range header into inclusive `(start, end)` bounds (M38).
+
+    Rejects multi-range headers, invalid syntax, and unsatisfiable ranges with ValueError.
+    """
+    if file_size <= 0:
+        raise ValueError("Cannot satisfy byte range on an empty file.")
+    if not range_header or not isinstance(range_header, str):
+        raise ValueError("Missing Range header.")
+
+    spec = range_header.strip()
+    if not spec.lower().startswith("bytes="):
+        raise ValueError("Only 'bytes=' unit is supported in Range header.")
+
+    range_part = spec[6:].strip()
+    if not range_part or "," in range_part or "-" not in range_part:
+        raise ValueError("Multi-range or malformed Range header is not supported.")
+
+    start_str, end_str = range_part.split("-", 1)
+    start_str = start_str.strip()
+    end_str = end_str.strip()
+
+    if not start_str and not end_str:
+        raise ValueError("Empty byte range bounds.")
+
+    if not start_str:
+        suffix_len = int(end_str)
+        if suffix_len <= 0:
+            raise ValueError("Suffix byte range length must be positive.")
+        start = max(0, file_size - suffix_len)
+        end = file_size - 1
+    else:
+        start = int(start_str)
+        if start < 0 or start >= file_size:
+            raise ValueError("Requested range start exceeds file size.")
+        if not end_str:
+            end = file_size - 1
+        else:
+            end = min(int(end_str), file_size - 1)
+            if end < start:
+                raise ValueError("Requested range end precedes start.")
+
+    return start, end
