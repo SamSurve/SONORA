@@ -24,6 +24,34 @@ MEDIA_EXTENSIONS: frozenset[str] = frozenset(
 )
 
 SUPPORTED_LOSSY_BITRATES: tuple[str, ...] = ("128", "192", "256", "320")
+SUPPORTED_VIDEO_HEIGHTS: tuple[int, ...] = (360, 480, 720, 1080, 1440, 2160)
+
+
+class VideoContainer(str, Enum):
+    """Supported video output containers (M21)."""
+
+    MP4 = "mp4"
+    MKV = "mkv"
+    WEBM = "webm"
+
+
+class MediaType(str, Enum):
+    """High-level media classification for library filtering (M36)."""
+
+    AUDIO = "audio"
+    VIDEO = "video"
+    ARCHIVE = "archive"
+
+
+class TrackStatus(str, Enum):
+    """Lifecycle states for individual playlist or single tracks (M25/M26)."""
+
+    PENDING = "pending"
+    DOWNLOADING = "downloading"
+    CONVERTING = "converting"
+    TAGGING = "tagging"
+    COMPLETED = "completed"
+    FAILED = "failed"
 
 
 class AudioSemantics(NamedTuple):
@@ -240,6 +268,59 @@ def parse_and_validate_audio_target(
     return base_codec, norm_q, canonical_code
 
 
+def parse_and_validate_video_target(
+    container: VideoContainer | str,
+    resolution: int | str | None = None,
+    available_heights: list[int] | None = None,
+) -> tuple[str, int | None]:
+    """Validates video container and optional max target resolution without upscaling (M21/M22).
+
+    Returns:
+        Tuple of (canonical_container, validated_height_or_none).
+
+    Raises:
+        ValueError: If container/resolution is unsupported or exceeds available source heights.
+    """
+    if isinstance(container, VideoContainer):
+        cont_norm = container.value
+    elif isinstance(container, str) and container.strip():
+        cont_norm = container.strip().lower()
+    else:
+        raise ValueError(f"Unsupported or empty video container: {container!r}")
+
+    if cont_norm not in {c.value for c in VideoContainer}:
+        supported = ", ".join(c.value for c in VideoContainer)
+        raise ValueError(
+            f"Unsupported video container '{container}'. Supported containers: {supported}."
+        )
+
+    parsed_height: int | None = None
+    if resolution is not None and str(resolution).strip():
+        res_str = str(resolution).strip().lower().rstrip("p")
+        if res_str not in ("best", "auto", "native"):
+            try:
+                parsed_height = int(res_str)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid video resolution '{resolution}'. Allowed heights: "
+                    f"{', '.join(f'{h}p' for h in SUPPORTED_VIDEO_HEIGHTS)}."
+                ) from exc
+            if parsed_height not in SUPPORTED_VIDEO_HEIGHTS:
+                raise ValueError(
+                    f"Unsupported video resolution '{parsed_height}p'. Allowed heights: "
+                    f"{', '.join(f'{h}p' for h in SUPPORTED_VIDEO_HEIGHTS)}."
+                )
+            if available_heights:
+                max_source = max(available_heights)
+                if parsed_height > max_source:
+                    raise ValueError(
+                        f"Requested resolution {parsed_height}p exceeds available source "
+                        f"maximum ({max_source}p); upscaling is prohibited."
+                    )
+
+    return cont_norm, parsed_height
+
+
 def classify_audio_conversion(
     target_format: str,
     target_quality: str | None = None,
@@ -452,4 +533,8 @@ class ErrorCode(str, Enum):
     FFMPEG_NOT_FOUND = "FFMPEG_NOT_FOUND"
     DOWNLOAD_CANCELLED = "DOWNLOAD_CANCELLED"
     RATE_LIMIT_EXCEEDED = "RATE_LIMIT_EXCEEDED"
+    QUEUE_FULL = "QUEUE_FULL"
+    UNSUPPORTED_MEDIA = "UNSUPPORTED_MEDIA"
+    FILE_TOO_LARGE = "FILE_TOO_LARGE"
+    CONFLICT = "CONFLICT"
     INTERNAL_ERROR = "INTERNAL_ERROR"
