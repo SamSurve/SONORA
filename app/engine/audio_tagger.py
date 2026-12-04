@@ -13,9 +13,10 @@ from mutagen.flac import FLAC, Picture
 from mutagen.id3 import APIC, ID3, TALB, TDRC, TIT2, TPE1, TRCK, TYER, ID3NoHeaderError
 from mutagen.mp4 import MP4, MP4Cover
 from mutagen.oggopus import OggOpus
+from mutagen.oggvorbis import OggVorbis
 from mutagen.wave import WAVE
 
-from app.core.constants import AudioFormat
+from app.core.constants import AudioFormat, parse_and_validate_audio_target
 from app.engine.ffmpeg_locator import get_ffmpeg_path
 
 logger = logging.getLogger(__name__)
@@ -25,56 +26,60 @@ def convert_audio(
     input_file: Path,
     output_file: Path,
     target_format: AudioFormat | str,
-    quality_kbps: str = "320",
+    quality_kbps: str | None = None,
 ) -> Path:
     """Transcodes an input audio/video file to the specified audio format using FFmpeg.
 
-    Executes strictly with shell=False.
+    Executes strictly with shell=False and rejects unsupported targets with ValueError.
 
     Args:
         input_file: Source audio or video file.
         output_file: Target output audio file path.
-        target_format: AudioFormat enum or string (e.g. 'mp3_320', 'flac', 'opus').
-        quality_kbps: Bitrate in kbps for CBR audio.
+        target_format: AudioFormat enum or string (e.g. 'mp3_320', 'flac', 'opus', 'ogg', 'aac').
+        quality_kbps: Optional bitrate/quality selector (e.g. '128', '192', '256', '320', 'v0').
 
     Returns:
         Path to the converted output file.
 
     Raises:
-        subprocess.CalledProcessError: If FFmpeg transcode fails.
+        ValueError: If target_format or quality_kbps is unsupported or invalid.
+        RuntimeError: If FFmpeg transcode fails.
         FileNotFoundError: If input file is missing.
     """
     if not input_file.exists():
         raise FileNotFoundError(f"Input file does not exist: {input_file}")
 
+    base_codec, norm_q, _ = parse_and_validate_audio_target(target_format, quality_kbps)
     ffmpeg_bin = get_ffmpeg_path()
     output_file.parent.mkdir(parents=True, exist_ok=True)
 
-    format_str = (
-        target_format.value if isinstance(target_format, AudioFormat) else str(target_format)
-    )
+    # Base command: overwrite output, disable stdin interaction, drop video streams
+    cmd: list[str] = [ffmpeg_bin, "-y", "-nostdin", "-i", str(input_file), "-vn"]
 
-    # Base command: overwrite output, no video stream
-    cmd: list[str] = [ffmpeg_bin, "-y", "-i", str(input_file), "-vn"]
-
-    if "mp3" in format_str:
+    if base_codec == "mp3":
         cmd.extend(["-c:a", "libmp3lame"])
-        if "vbr" in format_str:
+        if norm_q == "v0":
             cmd.extend(["-q:a", "0"])
         else:
-            bitrate = "256k" if "256" in format_str else f"{quality_kbps}k"
-            cmd.extend(["-b:a", bitrate])
-    elif "flac" in format_str:
+            cmd.extend(["-b:a", f"{norm_q}k"])
+    elif base_codec == "flac":
         cmd.extend(["-c:a", "flac"])
-    elif "opus" in format_str:
-        cmd.extend(["-c:a", "libopus", "-b:a", "160k"])
-    elif "m4a" in format_str or "aac" in format_str:
-        cmd.extend(["-c:a", "aac", "-b:a", "256k"])
-    elif "wav" in format_str:
+    elif base_codec == "wav":
         cmd.extend(["-c:a", "pcm_s16le"])
+    elif base_codec == "opus":
+        bitrate = "160k" if norm_q in ("best", "native") else f"{norm_q}k"
+        cmd.extend(["-c:a", "libopus", "-b:a", bitrate])
+    elif base_codec == "ogg":
+        bitrate = "192k" if norm_q in ("best", "native") else f"{norm_q}k"
+        cmd.extend(["-c:a", "libvorbis", "-b:a", bitrate])
+    elif base_codec == "m4a":
+        bitrate = "256k" if norm_q in ("best", "native") else f"{norm_q}k"
+        cmd.extend(["-c:a", "aac", "-b:a", bitrate])
+    elif base_codec == "aac":
+        bitrate = "256k" if norm_q in ("best", "native") else f"{norm_q}k"
+        cmd.extend(["-c:a", "aac", "-b:a", bitrate, "-f", "adts"])
     else:
-        # Default MP3 320k
-        cmd.extend(["-c:a", "libmp3lame", "-b:a", "320k"])
+        raise ValueError(f"Unsupported audio conversion target: {target_format!r}")
 
     cmd.append(str(output_file))
 
@@ -173,7 +178,20 @@ def tag_audio_file(
                 year,
             )
         elif ext == ".opus":
-            _tag_opus(
+            _tag_vorbis_container(
+                OggOpus,
+                file_path,
+                title,
+                artist,
+                album_title,
+                track_number,
+                artwork_data,
+                mime_type,
+                year,
+            )
+        elif ext == ".ogg":
+            _tag_vorbis_container(
+                OggVorbis,
                 file_path,
                 title,
                 artist,
@@ -193,6 +211,12 @@ def tag_audio_file(
                 artwork_data,
                 mime_type,
                 year,
+            )
+        elif ext == ".aac":
+            # Raw ADTS .aac lacks native MP4/ID3 atom frames; preserve clean ADTS sync frames.
+            logger.debug(
+                "Preserving raw ADTS .aac stream '%s' without container metadata header injection.",
+                file_path,
             )
         return True
     except Exception as e:
@@ -278,6 +302,35 @@ def _tag_wav(
     audio.save()
 
 
+def _convert_webp_to_jpeg(image_data: bytes) -> bytes | None:
+    """Converts WebP image bytes to JPEG bytes in memory for M4A/MP4 compatibility (MED-01)."""
+    if not image_data:
+        return None
+    try:
+        import io
+
+        from PIL import Image
+
+        with Image.open(io.BytesIO(image_data)) as img:
+            # Handle RGBA/transparency: composite onto clean white background
+            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                background = Image.new("RGB", img.size, (255, 255, 255))
+                rgba_img = img.convert("RGBA")
+                background.paste(rgba_img, mask=rgba_img.split()[-1])
+                rgb_img = background
+            elif img.mode != "RGB":
+                rgb_img = img.convert("RGB")
+            else:
+                rgb_img = img
+
+            out_io = io.BytesIO()
+            rgb_img.save(out_io, format="JPEG", quality=90)
+            return out_io.getvalue()
+    except Exception as e:
+        logger.warning("Failed in-memory WebP to JPEG conversion: %s", e)
+        return None
+
+
 def _tag_m4a(
     file_path: Path,
     title: str,
@@ -305,6 +358,19 @@ def _tag_m4a(
         elif artwork_data.startswith(b"\xff\xd8\xff") or artwork_data.startswith(b"\xff\xd8"):
             image_format = MP4Cover.FORMAT_JPEG
             audio["covr"] = [MP4Cover(artwork_data, imageformat=image_format)]
+        elif (
+            artwork_data.startswith(b"RIFF")
+            and len(artwork_data) >= 12
+            and artwork_data[8:12] == b"WEBP"
+        ):
+            converted_jpeg = _convert_webp_to_jpeg(artwork_data)
+            if converted_jpeg:
+                audio["covr"] = [MP4Cover(converted_jpeg, imageformat=MP4Cover.FORMAT_JPEG)]
+            else:
+                logger.warning(
+                    "WebP artwork conversion to JPEG failed for M4A cover tagging on '%s'.",
+                    file_path,
+                )
         else:
             logger.warning(
                 "Unsupported image magic bytes for M4A cover tagging on '%s'.", file_path
@@ -346,7 +412,8 @@ def _tag_flac(
     audio.save()
 
 
-def _tag_opus(
+def _tag_vorbis_container(
+    container_cls: type[OggOpus] | type[OggVorbis],
     file_path: Path,
     title: str,
     artist: str,
@@ -356,7 +423,7 @@ def _tag_opus(
     mime_type: str,
     year: int | str | None = None,
 ) -> None:
-    audio = OggOpus(str(file_path))
+    audio = container_cls(str(file_path))
     audio["title"] = [title]
     audio["artist"] = [artist]
     audio["album"] = [album]
@@ -373,8 +440,23 @@ def _tag_opus(
         pic.mime = mime_type
         pic.desc = "Cover"
         pic.data = artwork_data
-        # Ogg Opus uses METADATA_BLOCK_PICTURE base64 encoded
+        # Ogg Opus and Vorbis both store METADATA_BLOCK_PICTURE base64-encoded
         encoded_pic = base64.b64encode(pic.write()).decode("ascii")
         audio["metadata_block_picture"] = [encoded_pic]
 
     audio.save()
+
+
+def _tag_opus(
+    file_path: Path,
+    title: str,
+    artist: str,
+    album: str,
+    track_number: int | None,
+    artwork_data: bytes | None,
+    mime_type: str,
+    year: int | str | None = None,
+) -> None:
+    _tag_vorbis_container(
+        OggOpus, file_path, title, artist, album, track_number, artwork_data, mime_type, year
+    )
