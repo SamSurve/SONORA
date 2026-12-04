@@ -1,10 +1,45 @@
 # SONORA — PROJECT STATE
 
-**Current Phase:** Phase 6 — Public Web / Google Search / Production Readiness (COMPLETED)
-**Baseline Commit:** `6e9848e` (`feat: complete phase 5 media library features`)
+**Current Phase:** Post-`1cc02a4` Worktree Reconciliation & Verification (`PLAN.md` Batch 1)
+**Previous Commits:** `9913a28` (`origin/master`) -> `1cc02a4` (`feat(security): harden core constants, sessions, logging, and runtime yt-dlp SSRF protection`)
 **Remote:** `https://github.com/SamSurve/SONORA.git`
-**Branch:** `master`
-**Status:** Phase 6 Public Web, SEO, Security, Observability & Containerization Implemented & Verified
+**Branch:** `master` (local commits `1cc02a4` and Batch 1 unpushed)
+**Status:** Mixed Committed + Uncommitted Worktree — see Section 0A for exact **Committed**, **Uncommitted**, **Tested**, and **Unverified** status
+
+---
+
+## 0A. Reconciled Git, Verification & Worktree State (`2026-12-04`)
+
+| Workstream | Git Status | Verification Status | Evidence / Notes |
+| :--- | :--- | :--- | :--- |
+| **Phases 1–6 Baseline (`fce58b0`..`9913a28`)** | **Committed (`origin/master`)** | Historical passes recorded; full current suite **UNVERIFIED** | Core app, profiles, metadata editor, library, SEO/probes, Dockerfile, CI workflow. |
+| **Legacy Preservation (`app.py`, `music_fixer.py`, `templates/index.html`, `ffmpeg.exe`)** | **Committed / Protected** | **TESTED & PASSED (`2026-12-04`)** | `tests/test_preservation.py` (`4/4` passed in current session). |
+| **Commit `1cc02a4` (`SEC-01` session, `metadata.py`, `M16` `ytdlp_engine.py`, `test_ytdlp_ssrf_runtime.py`, `test_security.py`)** | **Committed (unpushed)** | **UNVERIFIED** in current session | Clean in working tree; `app/core/{config,constants,logging,security}.py` have further uncommitted post-`1cc02a4` edits. |
+| **Batch 1 Docs & Manifest (`migration/parts.json`, `STATE.md`, `TASKS.md`, `ROADMAP.md`, `PHASE_B.md`)** | **Committed (Batch 1, unpushed)** | `tests/test_push_part.py`, `tests/test_preservation.py`, Ruff, and `push_part.py plan` verified | Reconciled against `1cc02a4` and worktree; full `M16–M20` runtime remains unverified. |
+| **Nuclear Repairs (`SEC-01`–`LOG-01` remaining diffs) & `migration/push_part.py`** | **Uncommitted (`M` / `??`)** | `push_part.py` Ruff clean; `test_push_part.py` tracks worktree | Historical `REPAIR_*.md` entries predate current post-`1cc02a4` edits; re-verification required. |
+| **`M17` Offline DNS Fixes (`conftest.py`, modified tests)** | **Uncommitted (`M`)** | **UNVERIFIED** | `mock_public_dns` exists in `tests/conftest.py`; full `pytest` and `ruff` not yet run. |
+| **`M18–M20` & Batch A Core Hardening (`constants.py`, `audio_tagger.py`, `metadata_service.py`, `job_manager.py`, `endpoints.py`, `index.html`, `app.js`, new tests)** | **Uncommitted (`M` / `??`)** | **UNVERIFIED** | Code and test files exist on disk, **not complete** until diffs are inspected and `pytest` + `ruff` pass. |
+| **`PLAN.md`** | **Uncommitted (`??`)** | Active 5-file batch plan | Assigned to Part 5 in `migration/parts.json` for later delivery. |
+
+> **Historical Status Note:** The matrices below (`Sections 0–7`) preserve earlier `FIXED` / `COMPLETED` labels from historical sprint and repair reports (`3de1eda` / `CHANGELOG.md`). Because those working-tree diffs were not all committed and several files were subsequently modified, treat uncommitted entries as **code present / UNVERIFIED** until `PLAN.md` verification batches pass.
+
+---
+
+## 0. Nuclear Audit Repair Matrix (Historical Report Record — Uncommitted Portions Unverified)
+
+| Finding ID | Component | Severity | Issue Addressed | Status | Implementation Details |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **SEC-01** | Security / Privacy | **CRITICAL** | Public multi-user privacy leak (jobs, SSE, files exposed globally) | **FIXED** | Added 256-bit entropy cryptographic session tokens (`app/core/session.py`), DB migration `session_id TEXT` + index (`app/db/repository.py`), strict session ownership checks on all job/event/download endpoints, and zero-disclosure 404 responses (`app/api/v1/endpoints.py`). |
+| **SEC-02** | Security / SSRF | **HIGH** | SSRF DNS Rebinding / TOCTOU socket connection gap | **FIXED** | Implemented `safe_create_connection()` in `app/core/security.py`, hooked `yt_dlp.networking._urllib` / `_helper` connection factories in `app/engine/ytdlp_engine.py`, validating all candidate IPs at socket creation time and connecting directly to verified IP sockaddrs. |
+| **REL-01** | Reliability / Storage | **HIGH** | Disk-full retry thrashing & persistence failure | **FIXED** | Implemented `is_disk_full_error()` in `app/services/job_manager.py` checking ENOSPC, EDQUOT, WinErrors 112/39, and SQLite `SQLITE_FULL`. Immediately halts retry loops on storage exhaustion, reclaims scratchpads prior to DB write, releases worker registry locks, and emits sanitized user errors. |
+| **OPS-01** | Deployment / Docker | **HIGH** | Docker mounted volume permission crash | **FIXED** | Implemented `docker-entrypoint.sh` using `gosu` in `Dockerfile`, switched `docker-compose.yml` to named volume `sonora-data`, added `.write_probe` in `app/main.py:lifespan()`, safely enforcing `0750` permissions and unprivileged runtime user `sonora` (UID 1000). |
+| **CONC-01** | Concurrency / Windows | **HIGH** | Windows file-lock race during cancellation / Janitor cleanup | **FIXED** | Added `JobManager.get_running_job_ids()` in-memory active registry synchronization, updated `JanitorDaemon.run_janitor_cleanup()` in `app/engine/janitor.py` to union DB + in-memory active worker IDs before purging, and implemented `safe_rmtree()` with Windows read-only removal and exponential backoff retry. |
+| **DB-01** | Database / Concurrency | **HIGH** | SQLite lock contention from high-frequency progress updates | **FIXED** | Implemented bounded exponential backoff retries in `get_db_write()` for transient `SQLITE_BUSY`, separated immediate in-memory SSE telemetry from coalesced SQLite progress persistence ($\ge 1.5$s / $\ge 5\%$ delta / milestones), reducing disk write amplification by 99%. |
+| **PERF-01** | Performance / Storage | **HIGH** | Playlist archive 2× disk storage spike during packaging | **FIXED** | Implemented incremental source file reclaim in `app/engine/archive_packager.py`, atomic `.{title}.zip.tmp` staging, and cooperative cancellation during packaging, reducing peak disk storage by ~50% and eliminating duplicate unzipped tracks. |
+| **INF-01** | Infrastructure / yt-dlp | **HIGH** | Operator egress proxy and cookies configuration hooks | **FIXED** | Added optional `YTDLP_PROXY` and `YTDLP_COOKIES_PATH` settings in `app/core/config.py` and `app/engine/ytdlp_engine.py`, with fast-fail validation on non-existent cookie paths and zero credential logging. |
+| **SEC-03** | Security / Proxy IP | **MEDIUM** | Multi-hop proxy client IP header spoofing | **FIXED** | Implemented strict right-to-left trust chain traversal, CIDR network validation, IP normalization, and secure default empty `TRUSTED_PROXIES` in `app/core/security.py`, `app/core/config.py`, and `app/api/v1/endpoints.py`. |
+| **UI-01** | Frontend / UX | **MEDIUM** | Search input debounce & AbortController request lifecycle | **FIXED** | Implemented 250ms debounce utility with cancel capability, AbortController in-flight request cancellation, request generation token guard against stale responses, and silent AbortError handling in `app/static/js/app.js`. |
+| **LOG-01** | Observability / Logging | **MEDIUM** | Missing correlation ID & observability tracing | **FIXED** | Implemented async-safe `contextvars` request ID tracking, incoming `X-Request-ID` header validation/sanitization, `CorrelationIdFilter` for standard LogRecords, response header injection, and background worker thread context binding in `app/core/logging.py`, `app/main.py`, `app/api/v1/endpoints.py`, and `app/services/job_manager.py`. |
 
 ---
 

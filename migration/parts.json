@@ -1,0 +1,176 @@
+{
+  "version": 1,
+  "batch_name": "Post-1cc02a4 Worktree 5-Part Delivery (Core Hardening, Engine, API, UI & Docs)",
+  "excluded_paths": [
+    "test_probe.txt",
+    "t, hashlib, pathlib, re, subprocess, sys"
+  ],
+  "protected_paths": [
+    "app.py",
+    "music_fixer.py",
+    "templates/index.html",
+    "ffmpeg.exe",
+    "test_probe.txt",
+    "SONORA-backup"
+  ],
+  "parts": [
+    {
+      "part": 1,
+      "name": "Core Configuration, Constants, Logging, Security & Batch A Tests",
+      "commit_message": "feat(core): add batch-a constants, log redaction, upload/range helpers, and limit configs",
+      "depends_on": [],
+      "files": [
+        "app/core/config.py",
+        "app/core/constants.py",
+        "app/core/logging.py",
+        "app/core/security.py",
+        "tests/test_core_hardening_batch_a.py"
+      ],
+      "tests": [
+        "tests/test_preservation.py",
+        "tests/test_security.py",
+        "tests/test_ytdlp_engine.py",
+        "tests/test_ytdlp_ssrf_runtime.py",
+        "tests/test_core_hardening_batch_a.py"
+      ]
+    },
+    {
+      "part": 2,
+      "name": "Database WAL Contention, Storage Lifecycle & Audio Codec Engine",
+      "commit_message": "feat(engine): harden SQLite WAL retries, janitor cleanup, ZIP packaging, and audio tagging",
+      "depends_on": [1],
+      "files": [
+        "app/db/database.py",
+        "app/db/repository.py",
+        "app/engine/archive_packager.py",
+        "app/engine/audio_tagger.py",
+        "app/engine/janitor.py",
+        "tests/test_archive_packager.py",
+        "tests/test_archive_storage.py",
+        "tests/test_audio_tagger.py",
+        "tests/test_audio_tagger_webp.py",
+        "tests/test_concurrency_database.py"
+      ],
+      "tests": [
+        "tests/test_preservation.py",
+        "tests/test_database.py",
+        "tests/test_concurrency_database.py",
+        "tests/test_concurrency_wal.py",
+        "tests/test_archive_packager.py",
+        "tests/test_archive_storage.py",
+        "tests/test_audio_tagger.py",
+        "tests/test_audio_tagger_webp.py",
+        "tests/test_janitor.py",
+        "tests/test_sanitizer.py"
+      ]
+    },
+    {
+      "part": 3,
+      "name": "Services, API v1 Endpoints, Audio Matrix & Quality Guardrails",
+      "commit_message": "feat(api): wire profile/format resolution, audio matrix MIME delivery, metadata telemetry, and offline test reliability",
+      "depends_on": [1, 2],
+      "files": [
+        "app/api/v1/endpoints.py",
+        "app/main.py",
+        "app/services/job_manager.py",
+        "app/services/metadata_service.py",
+        "tests/conftest.py",
+        "tests/test_api.py",
+        "tests/test_audio_matrix.py",
+        "tests/test_concurrency_cancellation.py",
+        "tests/test_correlation_id_logging.py",
+        "tests/test_infra_ytdlp_config.py",
+        "tests/test_job_manager.py",
+        "tests/test_library.py",
+        "tests/test_metadata_editor.py",
+        "tests/test_profiles.py",
+        "tests/test_quality_guardrails.py",
+        "tests/test_quota_enforcement.py",
+        "tests/test_reliability_disk.py",
+        "tests/test_security_multiuser.py",
+        "tests/test_security_proxy_ip.py"
+      ],
+      "tests": [
+        "tests/test_preservation.py",
+        "tests/test_api.py",
+        "tests/test_audio_matrix.py",
+        "tests/test_concurrency_cancellation.py",
+        "tests/test_correlation_id_logging.py",
+        "tests/test_infra_ytdlp_config.py",
+        "tests/test_job_manager.py",
+        "tests/test_library.py",
+        "tests/test_metadata_editor.py",
+        "tests/test_metadata_service.py",
+        "tests/test_profiles.py",
+        "tests/test_quality_guardrails.py",
+        "tests/test_quota_enforcement.py",
+        "tests/test_reliability_disk.py",
+        "tests/test_security_multiuser.py",
+        "tests/test_security_proxy_ip.py",
+        "tests/test_startup_recovery.py",
+        "tests/test_ffmpeg_locator.py"
+      ]
+    },
+    {
+      "part": 4,
+      "name": "Frontend SPA, Container Hardening & Readiness Verification",
+      "commit_message": "feat(ui,ops): update format/quality UI disclosures, search debounce, and Docker entrypoint setup",
+      "depends_on": [1, 2, 3],
+      "files": [
+        "app/static/css/styles.css",
+        "app/static/index.html",
+        "app/static/js/app.js",
+        "Dockerfile",
+        "docker-compose.yml",
+        "docker-entrypoint.sh",
+        "tests/test_frontend.py",
+        "tests/test_frontend_search_debounce.py",
+        "tests/test_production_readiness.py"
+      ],
+      "tests": [
+        "tests/test_preservation.py",
+        "tests/test_frontend.py",
+        "tests/test_frontend_search_debounce.py",
+        "tests/test_production_readiness.py"
+      ]
+    },
+    {
+      "part": 5,
+      "name": "Governance Docs, Audit/Repair Reports & 5-Part Push Tooling",
+      "commit_message": "docs(governance,migration): add remaining plans, repair records, and push_part workflow",
+      "depends_on": [1, 2, 3, 4],
+      "files": [
+        "CHANGELOG.md",
+        "ARCHITECTURE.md",
+        "DEVELOPMENT_RULES.md",
+        "NUCLEAR_AUDIT_RECONCILIATION.md",
+        "NUCLEAR_PRODUCTION_AUDIT.md",
+        "PLAN.md",
+        "PRODUCT_VISION.md",
+        "PROJECT_MASTER.md",
+        "REPAIR_CONC_01_WINDOWS_FILE_LOCK.md",
+        "REPAIR_DB_01_SQLITE_CONTENTION.md",
+        "REPAIR_INF_01_YOUTUBE_DEPLOYMENT.md",
+        "REPAIR_LOG_01_CORRELATION_ID_OBSERVABILITY.md",
+        "REPAIR_MED_01_WEBP_M4A_ARTWORK.md",
+        "REPAIR_OPS_01_DOCKER_PERMISSIONS.md",
+        "REPAIR_PERF_01_PLAYLIST_ARCHIVE_STORAGE.md",
+        "REPAIR_REL_01_DISK_FULL.md",
+        "REPAIR_SEC_01_SESSION_OWNERSHIP.md",
+        "REPAIR_SEC_02_SSRF_DNS_REBINDING.md",
+        "REPAIR_SEC_03_PROXY_CLIENT_IP_HARDENING.md",
+        "REPAIR_UI_01_SEARCH_DEBOUNCE_ABORT.md",
+        "SONORA_Option_A_Final_Execution_Checklist.txt",
+        "TECH_STACK.md",
+        "docs/repositories/INTEGRATION_PLAN.md",
+        "docs/roadmap/BATCH_01.md",
+        "migration/push_part.py",
+        "tests/test_push_part.py"
+      ],
+      "tests": [
+        "tests/test_preservation.py",
+        "tests/test_push_part.py"
+      ]
+    }
+  ]
+}
