@@ -41,6 +41,20 @@ try:
         # Security & Abuse Mitigation
         MAX_PLAYLIST_ITEMS: int = 100
         RATE_LIMIT_PER_MINUTE: int = 10
+        METADATA_RATE_LIMIT_PER_MINUTE: int = 30
+        DOWNLOAD_RATE_LIMIT_PER_MINUTE: int = 60
+        MAX_UPLOAD_BYTES: int = 512 * 1024 * 1024
+        MAX_ARCHIVE_BYTES: int = 2 * 1024 * 1024 * 1024
+        MAX_ARCHIVE_ENTRIES: int = 100
+        MAX_DURATION_SECONDS: int = 7200
+        MAX_FILESIZE_BYTES: int = 2 * 1024 * 1024 * 1024
+        MAX_QUEUED_JOBS: int = 50
+        MAX_ACTIVE_JOBS_PER_SESSION: int = 5
+        MAX_SSE_PER_SESSION: int = 8
+        SSE_QUEUE_MAXSIZE: int = 100
+        MAX_SESSION_STORAGE_BYTES: int = 5 * 1024 * 1024 * 1024
+        CIRCUIT_BREAKER_THRESHOLD: int = 5
+        CIRCUIT_BREAKER_COOLDOWN_SECONDS: int = 60
 
         # CORS Policy (Restrictive, explicit origin whitelist)
         CORS_ORIGINS: list[str] = [
@@ -146,6 +160,38 @@ except ImportError:
 
             self.MAX_PLAYLIST_ITEMS: int = int(os.getenv("MAX_PLAYLIST_ITEMS", "100"))
             self.RATE_LIMIT_PER_MINUTE: int = int(os.getenv("RATE_LIMIT_PER_MINUTE", "10"))
+            self.METADATA_RATE_LIMIT_PER_MINUTE: int = int(
+                os.getenv("METADATA_RATE_LIMIT_PER_MINUTE", "30")
+            )
+            self.DOWNLOAD_RATE_LIMIT_PER_MINUTE: int = int(
+                os.getenv("DOWNLOAD_RATE_LIMIT_PER_MINUTE", "60")
+            )
+            self.MAX_UPLOAD_BYTES: int = int(
+                os.getenv("MAX_UPLOAD_BYTES", str(512 * 1024 * 1024))
+            )
+            self.MAX_ARCHIVE_BYTES: int = int(
+                os.getenv("MAX_ARCHIVE_BYTES", str(2 * 1024 * 1024 * 1024))
+            )
+            self.MAX_ARCHIVE_ENTRIES: int = int(os.getenv("MAX_ARCHIVE_ENTRIES", "100"))
+            self.MAX_DURATION_SECONDS: int = int(os.getenv("MAX_DURATION_SECONDS", "7200"))
+            self.MAX_FILESIZE_BYTES: int = int(
+                os.getenv("MAX_FILESIZE_BYTES", str(2 * 1024 * 1024 * 1024))
+            )
+            self.MAX_QUEUED_JOBS: int = int(os.getenv("MAX_QUEUED_JOBS", "50"))
+            self.MAX_ACTIVE_JOBS_PER_SESSION: int = int(
+                os.getenv("MAX_ACTIVE_JOBS_PER_SESSION", "5")
+            )
+            self.MAX_SSE_PER_SESSION: int = int(os.getenv("MAX_SSE_PER_SESSION", "8"))
+            self.SSE_QUEUE_MAXSIZE: int = int(os.getenv("SSE_QUEUE_MAXSIZE", "100"))
+            self.MAX_SESSION_STORAGE_BYTES: int = int(
+                os.getenv("MAX_SESSION_STORAGE_BYTES", str(5 * 1024 * 1024 * 1024))
+            )
+            self.CIRCUIT_BREAKER_THRESHOLD: int = int(
+                os.getenv("CIRCUIT_BREAKER_THRESHOLD", "5")
+            )
+            self.CIRCUIT_BREAKER_COOLDOWN_SECONDS: int = int(
+                os.getenv("CIRCUIT_BREAKER_COOLDOWN_SECONDS", "60")
+            )
 
             raw_cors = os.getenv(
                 "CORS_ORIGINS",
