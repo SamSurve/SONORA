@@ -159,7 +159,22 @@
                   <button type="button" id="clear-btn" class="clear-btn" title="Clear input" aria-label="Clear">✕</button>
                   <button type="submit" id="submit-btn" class="btn btn-primary submit-btn">Inspect</button>
                 </div>
+                <div class="mode-selection-row" id="mode-selection-panel" role="radiogroup" aria-label="Inspection Mode">
+                  <span class="bitrate-label">Mode:</span>
+                  <button type="button" role="radio" aria-checked="true" tabindex="0" class="btn btn-sm btn-secondary mode-chip active" data-mode="auto">Auto</button>
+                  <button type="button" role="radio" aria-checked="false" tabindex="-1" class="btn btn-sm btn-secondary mode-chip" data-mode="single">Single Track</button>
+                  <button type="button" role="radio" aria-checked="false" tabindex="-1" class="btn btn-sm btn-secondary mode-chip" data-mode="playlist">Playlist</button>
+                </div>
               </form>
+
+              <!-- Local User-Owned Media Upload Panel -->
+              <div class="upload-media-panel" id="upload-media-panel">
+                <label for="media-upload-input" class="bitrate-label">Or Upload User-Owned Media:</label>
+                <div class="bitrate-selection-row">
+                  <input type="file" id="media-upload-input" class="select-field" accept=".mp3,.m4a,.aac,.opus,.ogg,.flac,.wav,.mp4,.mkv,.webm,audio/*,video/*" aria-label="Upload user-owned audio or video file">
+                  <button type="button" id="upload-submit-btn" class="btn btn-secondary btn-sm">Upload &amp; Convert</button>
+                </div>
+              </div>
 
               <!-- Download Profile Selection Panel -->
               <div class="profile-selection-panel">
@@ -205,6 +220,18 @@
                     <span class="chip-name">FLAC</span>
                     <span class="chip-desc">Lossless Container</span>
                   </button>
+                  <button type="button" role="radio" aria-checked="false" tabindex="-1" class="format-chip" data-format="wav" data-quality="lossless">
+                    <span class="chip-name">WAV</span>
+                    <span class="chip-desc">Uncompressed PCM</span>
+                  </button>
+                  <button type="button" role="radio" aria-checked="false" tabindex="-1" class="format-chip" data-format="ogg" data-quality="192">
+                    <span class="chip-name">OGG Vorbis</span>
+                    <span class="chip-desc">Open Container</span>
+                  </button>
+                  <button type="button" role="radio" aria-checked="false" tabindex="-1" class="format-chip" data-format="aac" data-quality="256">
+                    <span class="chip-name">AAC (ADTS)</span>
+                    <span class="chip-desc">Hardware Audio</span>
+                  </button>
                   <button type="button" role="radio" aria-checked="false" tabindex="-1" class="format-chip" data-format="mp3_256" data-quality="256">
                     <span class="chip-name">MP3 256k</span>
                     <span class="chip-desc">Balanced Storage</span>
@@ -214,7 +241,35 @@
                     <span class="chip-desc">Perceptual Opt</span>
                   </button>
                 </div>
-                <p class="quality-note" id="quality-note" aria-live="polite">Direct Stream Copy preserves raw source stream without lossy re-encoding.</p>
+                <div class="bitrate-selection-row">
+                  <label for="bitrate-select" class="bitrate-label">Bitrate / Mode:</label>
+                  <select id="bitrate-select" class="select-field bitrate-select" aria-label="Target bitrate or quality mode">
+                    <option value="320" selected>320 kbps CBR</option>
+                    <option value="256">256 kbps CBR</option>
+                    <option value="192">192 kbps CBR</option>
+                    <option value="128">128 kbps CBR</option>
+                    <option value="v0">VBR V0 (~245 kbps)</option>
+                  </select>
+                </div>
+                <div class="bitrate-selection-row" id="video-options-panel">
+                  <label for="video-container-select" class="bitrate-label">Video Container:</label>
+                  <select id="video-container-select" class="select-field bitrate-select" aria-label="Target video container">
+                    <option value="mp4" selected>MP4</option>
+                    <option value="mkv">MKV</option>
+                    <option value="webm">WebM</option>
+                  </select>
+                  <label for="video-resolution-select" class="bitrate-label">Max Resolution:</label>
+                  <select id="video-resolution-select" class="select-field bitrate-select" aria-label="Target maximum video resolution">
+                    <option value="best" selected>Best Available</option>
+                    <option value="2160">2160p (4K)</option>
+                    <option value="1440">1440p (QHD)</option>
+                    <option value="1080">1080p (FHD)</option>
+                    <option value="720">720p (HD)</option>
+                    <option value="480">480p (SD)</option>
+                    <option value="360">360p</option>
+                  </select>
+                </div>
+                <p class="quality-note" id="quality-note" aria-live="polite">Lossy transcode to MP3 at 320 kbps for broad playback compatibility.</p>
               </div>
             </div>
 
@@ -234,6 +289,8 @@
                 <span id="ready-type-badge" class="type-badge">Single Track</span>
                 <span id="ready-duration" class="meta-duration-pill">0:00</span>
               </div>
+              <p id="ready-source-quality" class="source-quality-pill" aria-live="polite"></p>
+              <div id="ready-conversion-warning" class="conversion-warning-banner" role="status" aria-live="polite" style="display:none;"></div>
 
               <div class="meta-editor-layout">
                 <!-- Artwork Section -->
@@ -420,6 +477,7 @@
                   <option value="standard">Standard</option>
                   <option value="space_saver">Space Saver</option>
                   <option value="raw_video">Raw Video</option>
+                  <option value="custom">Custom</option>
                 </select>
               </div>
 

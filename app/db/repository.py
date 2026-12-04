@@ -24,6 +24,11 @@ CREATE TABLE IF NOT EXISTS jobs (
     file_path TEXT,
     file_size INTEGER,
     error_message TEXT,
+    session_id TEXT,
+    artist TEXT,
+    album TEXT,
+    duration_seconds INTEGER,
+    media_type TEXT,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     completed_at TIMESTAMP,
     expires_at TIMESTAMP
@@ -36,6 +41,7 @@ CREATE TABLE IF NOT EXISTS tracks (
     track_title TEXT NOT NULL,
     duration INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'pending',
+    error_message TEXT,
     FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE,
     UNIQUE(job_id, track_index)
 );
@@ -52,17 +58,41 @@ def init_db(conn: sqlite3.Connection) -> None:
     """Idempotently executes table creation, index setup, and column migrations."""
     conn.executescript(SCHEMA_SQL)
 
-    # Check for is_playlist and profile columns in existing databases and migrate if missing
+    # Check for missing columns on jobs in existing databases and migrate idempotently
     cursor = conn.execute("PRAGMA table_info(jobs);")
-    columns = {row[1] for row in cursor.fetchall()}
-    if "is_playlist" not in columns:
+    job_columns = {row[1] for row in cursor.fetchall()}
+    if "is_playlist" not in job_columns:
         conn.execute("ALTER TABLE jobs ADD COLUMN is_playlist INTEGER NOT NULL DEFAULT 0;")
-    if "profile" not in columns:
+    if "profile" not in job_columns:
         conn.execute("ALTER TABLE jobs ADD COLUMN profile TEXT NOT NULL DEFAULT 'standard';")
+    if "session_id" not in job_columns:
+        conn.execute("ALTER TABLE jobs ADD COLUMN session_id TEXT;")
+    if "artist" not in job_columns:
+        conn.execute("ALTER TABLE jobs ADD COLUMN artist TEXT;")
+    if "album" not in job_columns:
+        conn.execute("ALTER TABLE jobs ADD COLUMN album TEXT;")
+    if "duration_seconds" not in job_columns:
+        conn.execute("ALTER TABLE jobs ADD COLUMN duration_seconds INTEGER;")
+    if "media_type" not in job_columns:
+        conn.execute("ALTER TABLE jobs ADD COLUMN media_type TEXT;")
 
-    # Ensure unique index exists on tracks(job_id, track_index) for legacy databases (HIGH-05)
+    # Check for missing columns on tracks in existing databases and migrate idempotently
+    track_cursor = conn.execute("PRAGMA table_info(tracks);")
+    track_columns = {row[1] for row in track_cursor.fetchall()}
+    if "error_message" not in track_columns:
+        conn.execute("ALTER TABLE tracks ADD COLUMN error_message TEXT;")
+
+    # Ensure indexes exist on legacy databases
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_tracks_job_track ON tracks(job_id, track_index);"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_session_id ON jobs(session_id);")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_jobs_session_status_created "
+        "ON jobs(session_id, status, created_at);"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_jobs_status_expires ON jobs(status, expires_at);"
     )
 
 
@@ -76,8 +106,13 @@ def create_job(
     title: str | None = None,
     expires_at: datetime | None = None,
     profile: str = "standard",
+    session_id: str | None = None,
+    artist: str | None = None,
+    album: str | None = None,
+    duration_seconds: int | None = None,
+    media_type: str | None = None,
 ) -> dict[str, Any]:
-    """Inserts a new job record."""
+    """Inserts a new job record with session ownership."""
     now = datetime.now(UTC).isoformat()
     expires_str = expires_at.isoformat() if expires_at else None
     playlist_int = 1 if is_playlist else 0
@@ -85,9 +120,10 @@ def create_job(
     query = """
     INSERT INTO jobs (
         id, url, title, format, quality, profile, is_playlist,
-        status, progress, created_at, expires_at
+        status, progress, session_id, artist, album, duration_seconds,
+        media_type, created_at, expires_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?, ?, ?, ?, ?)
     """
     conn.execute(
         query,
@@ -99,16 +135,31 @@ def create_job(
             quality,
             profile,
             playlist_int,
+            session_id,
+            artist,
+            album,
+            duration_seconds,
+            media_type,
             now,
             expires_str,
         ),
     )
-    return get_job(conn, job_id)  # type: ignore[return-value]
+    return get_job(conn, job_id, session_id=session_id)  # type: ignore[return-value]
 
 
-def get_job(conn: sqlite3.Connection, job_id: str) -> dict[str, Any] | None:
-    """Retrieves a single job by its UUID."""
-    cursor = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,))
+def get_job(
+    conn: sqlite3.Connection,
+    job_id: str,
+    session_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Retrieves a single job by its UUID, optionally verified against owner session_id."""
+    if session_id is not None:
+        cursor = conn.execute(
+            "SELECT * FROM jobs WHERE id = ? AND session_id = ?",
+            (job_id, session_id),
+        )
+    else:
+        cursor = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,))
     row = cursor.fetchone()
     return dict(row) if row else None
 
@@ -123,6 +174,10 @@ def update_job_status(
     file_path: str | None = None,
     file_size: int | None = None,
     error_message: str | None = None,
+    artist: str | None = None,
+    album: str | None = None,
+    duration_seconds: int | None = None,
+    media_type: str | None = None,
 ) -> bool:
     """Updates job progress and status attributes."""
     fields = ["status = ?"]
@@ -146,6 +201,18 @@ def update_job_status(
     if error_message is not None:
         fields.append("error_message = ?")
         params.append(error_message)
+    if artist is not None:
+        fields.append("artist = ?")
+        params.append(artist)
+    if album is not None:
+        fields.append("album = ?")
+        params.append(album)
+    if duration_seconds is not None:
+        fields.append("duration_seconds = ?")
+        params.append(duration_seconds)
+    if media_type is not None:
+        fields.append("media_type = ?")
+        params.append(media_type)
 
     if status == "completed":
         fields.append("completed_at = ?")
@@ -166,12 +233,13 @@ def add_track_to_job(
 ) -> int:
     """Inserts or updates an individual track entry linked to a playlist job (HIGH-05)."""
     query = """
-    INSERT INTO tracks (job_id, track_index, track_title, duration, status)
-    VALUES (?, ?, ?, ?, 'pending')
+    INSERT INTO tracks (job_id, track_index, track_title, duration, status, error_message)
+    VALUES (?, ?, ?, ?, 'pending', NULL)
     ON CONFLICT(job_id, track_index) DO UPDATE SET
         track_title = excluded.track_title,
         duration = excluded.duration,
-        status = 'pending'
+        status = 'pending',
+        error_message = NULL
     """
     cursor = conn.execute(query, (job_id, track_index, track_title, duration))
     return cursor.lastrowid or 0
@@ -190,10 +258,18 @@ def update_track_status(
     job_id: str,
     track_index: int,
     status: str,
+    error_message: str | None = None,
 ) -> bool:
-    """Updates the status of a specific track within a playlist job."""
-    query = "UPDATE tracks SET status = ? WHERE job_id = ? AND track_index = ?"
-    cursor = conn.execute(query, (status, job_id, track_index))
+    """Updates the status and optional error_message of a specific track within a job."""
+    if error_message is not None:
+        query = (
+            "UPDATE tracks SET status = ?, error_message = ? "
+            "WHERE job_id = ? AND track_index = ?"
+        )
+        cursor = conn.execute(query, (status, error_message, job_id, track_index))
+    else:
+        query = "UPDATE tracks SET status = ? WHERE job_id = ? AND track_index = ?"
+        cursor = conn.execute(query, (status, job_id, track_index))
     return cursor.rowcount > 0
 
 
@@ -243,33 +319,46 @@ def list_jobs_paginated(
     status: str | None = None,
     profile: str | None = None,
     search_query: str | None = None,
+    session_id: str | None = None,
+    media_type: str | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Lists jobs with pagination, status/profile filtering, search, and track count aggregation."""
-    where_clauses: list[str] = []
-    params: list[Any] = []
+    """Lists jobs with pagination, status/profile/media_type filtering, search, and session."""
+    status_val = status if status else None
+    profile_val = profile if profile else None
+    media_type_val = media_type if media_type else None
+    query_pattern = (
+        f"%{search_query.strip()}%" if search_query and search_query.strip() else None
+    )
 
-    if status:
-        where_clauses.append("j.status = ?")
-        params.append(status)
+    filter_params: tuple[Any, ...] = (
+        session_id,
+        session_id,
+        status_val,
+        status_val,
+        profile_val,
+        profile_val,
+        media_type_val,
+        media_type_val,
+        query_pattern,
+        query_pattern,
+        query_pattern,
+        query_pattern,
+    )
 
-    if profile:
-        where_clauses.append("j.profile = ?")
-        params.append(profile)
-
-    if search_query:
-        query_pattern = f"%{search_query.strip()}%"
-        where_clauses.append("(j.title LIKE ? OR j.url LIKE ? OR j.id LIKE ?)")
-        params.extend([query_pattern, query_pattern, query_pattern])
-
-    where_str = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
-
-    # Count total matching records
-    count_sql = f"SELECT COUNT(*) FROM jobs j {where_str}"
-    count_cursor = conn.execute(count_sql, tuple(params))
+    # Static parameterized SQL predicates (no dynamic SQL fragment formatting)
+    count_sql = """
+    SELECT COUNT(*) FROM jobs j
+    WHERE (? IS NULL OR j.session_id = ?)
+      AND (? IS NULL OR j.status = ?)
+      AND (? IS NULL OR j.profile = ?)
+      AND (? IS NULL OR j.media_type = ?)
+      AND (? IS NULL OR j.title LIKE ? OR j.url LIKE ? OR j.id LIKE ?)
+    """
+    count_cursor = conn.execute(count_sql, filter_params)
     total_count = count_cursor.fetchone()[0]
 
     # Select page records with aggregated track_count
-    data_sql = f"""
+    data_sql = """
     SELECT
         j.id,
         j.url,
@@ -285,21 +374,28 @@ def list_jobs_paginated(
         j.file_path,
         j.file_size,
         j.error_message,
+        j.artist,
+        j.album,
+        j.duration_seconds,
+        j.media_type,
         j.created_at,
         j.completed_at,
         j.expires_at,
         COUNT(t.id) AS track_count
     FROM jobs j
     LEFT JOIN tracks t ON j.id = t.job_id
-    {where_str}
+    WHERE (? IS NULL OR j.session_id = ?)
+      AND (? IS NULL OR j.status = ?)
+      AND (? IS NULL OR j.profile = ?)
+      AND (? IS NULL OR j.media_type = ?)
+      AND (? IS NULL OR j.title LIKE ? OR j.url LIKE ? OR j.id LIKE ?)
     GROUP BY j.id
     ORDER BY j.created_at DESC
     LIMIT ? OFFSET ?
     """
-    data_params = list(params)
-    data_params.extend([limit, offset])
+    data_params = (*filter_params, limit, offset)
 
-    cursor = conn.execute(data_sql, tuple(data_params))
+    cursor = conn.execute(data_sql, data_params)
     rows = [dict(r) for r in cursor.fetchall()]
     return rows, total_count
 

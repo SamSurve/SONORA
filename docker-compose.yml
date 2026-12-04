@@ -6,6 +6,14 @@ services:
     image: sonora:latest
     container_name: sonora-app
     restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 2g
+    cpus: "2.0"
     ports:
       - "8000:8000"
     environment:
@@ -15,11 +23,17 @@ services:
       - MAX_CONCURRENT_WORKERS=4
       - RATE_LIMIT_PER_MINUTE=10
       - JANITOR_SWEEP_INTERVAL_SECONDS=300
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=512m
     volumes:
-      - ./data:/app/data
+      - sonora-data:/app/data
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/healthz"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 10s
+
+volumes:
+  sonora-data:
+    driver: local
