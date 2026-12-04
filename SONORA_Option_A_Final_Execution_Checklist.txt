@@ -1,0 +1,268 @@
+> **STATUS: SUPERSEDED HISTORICAL CHECKLIST (2026-12-04)**
+>
+> This `Option A (A1–A5)` execution checklist is retained for historical audit traceability only and must **not** be executed directly. It has been superseded by:
+> - `1cc02a4` — Initial `M16` SSRF/session/metadata security commit on `master`
+> - `c7f537e` — Batch 1 reconciliation (`migration/parts.json`, `STATE.md`, `TASKS.md`, `docs/roadmap/ROADMAP.md`, `docs/roadmap/PHASE_B.md`)
+> - `18c8a47` — Batch 2 schema, ZIP limits, UI controls, Compose hardening, and CI pinning
+> - Batch 3 commits — `.env.example`, `requirements.txt`, `pyproject.toml`, `ARCHITECTURE.md` reconciliation
+>
+> For current remaining work and commit/verification sequencing, follow `PLAN.md` (`Batches 4–10`) and `migration/parts.json`.
+
+---
+
+Analyzed endpoints.py:L235-295
+
+# SONORA — Option A Final Execution Checklist (`A1–A5`)
+
+**Execution Mode Today:** **PLANNING ONLY.** Zero files modified, zero Git staging/commits/pushes performed.  
+**Owner Decisions Applied:**
+1. Keep Option A: five sequential commits (`A1` → `A2` → `A3` → `A4` → `A5`).
+2. Fix `ErrorCode.PLAYLIST_TOO_LARGE` in [app/api/v1/endpoints.py](file:///E:/MUSIC%20DOWNLODER/app/api/v1/endpoints.py#L422) during **`A1`** (use `ErrorCode.STORAGE_LIMIT_EXCEEDED`, matching `create_download_job()` at lines `248–255` without altering `app/core/constants.py`).
+3. Defer general test reliability (`13` offline DNS + `test_17` + `#sites`) and the `113` Ruff violations to Phase B **`M17`**.
+4. Restore all deleted security test coverage in [tests/test_security.py](file:///E:/MUSIC%20DOWNLODER/tests/test_security.py) **before committing `A1`**.
+5. Preserve all protected legacy files (`app.py`, `music_fixer.py`, `templates/index.html`, `ffmpeg.exe`, `test_probe.txt`) and existing uncommitted work.
+
+---
+
+## Pre-Execution Safety Gate (`Step 0` — Before Touching Index or Files)
+
+- [ ] **Create Lossless Pre-Staging Backup (Outside Repo Working Tree):** Save full `git diff HEAD > <scratch>/phase_a_full.patch`, `git status --porcelain -uall > <scratch>/phase_a_status.txt`, and exact copies of all `25` modified + `36` untracked files under `<scratch>/phase_a_backup/` (never touch `SONORA-backup`).
+- [ ] **Verify Protected Baseline Hashes:** Confirm `tests/test_preservation.py` passes (`4/4`) and [test_probe.txt](file:///E:/MUSIC%20DOWNLODER/test_probe.txt) (`4` bytes, `"test"`, SHA256 prefix `9f86d081`) is unmodified.
+- [ ] **Confirm Exclusions (Already Committed at `HEAD` `9913a28` / `0238f5a` / `edcb01b` / `8c659f3`):** Exclude [app/core/config.py](file:///E:/MUSIC%20DOWNLODER/app/core/config.py), [.env.example](file:///E:/MUSIC%20DOWNLODER/.env.example), [pyproject.toml](file:///E:/MUSIC%20DOWNLODER/pyproject.toml), [requirements.txt](file:///E:/MUSIC%20DOWNLODER/requirements.txt), [README.md](file:///E:/MUSIC%20DOWNLODER/README.md), and permanently exclude [test_probe.txt](file:///E:/MUSIC%20DOWNLODER/test_probe.txt).
+
+---
+
+## Commit `A1` — Security & Session Isolation (`SEC-01`, `SEC-02`, `SEC-03` + `retry` Crash Fix)
+
+### 1. Exact Files & Changes to Include
+- **Pre-Commit Restoration & Bugfix (Authorized Edits Before Staging `A1`):**
+  - [ ] [tests/test_security.py](file:///E:/MUSIC%20DOWNLODER/tests/test_security.py): Keep `SEC-02` socket/DNS-rebinding tests **and restore** deleted `HEAD` security assertions:
+    - `TestProtocolAndFormatValidation`: `test_empty_or_non_string_urls` (`""`, `None`), `test_unsupported_protocols` (`file://`, `gopher://`, `ftp://`, `data:`, `dict://`, `ldap://`), `test_missing_hostname` (`http://`).
+    - Direct `validate_url(..., resolve_dns=True)` literal checks: loopback (`127.0.0.1`, `127.255.255.254`), RFC1918, `169.254.169.254`, **CGNAT (`100.64.0.1`, `100.127.255.254`)**, bracketed IPv6 including `[0:0:0:0:0:0:0:1]` and `[fec0::1]`.
+    - Missing internal domain suffixes (`sub.localhost`, `nas.home`, `intranet.corp`).
+    - Missing redirect tests: `test_benign_redirect`, `test_redirect_to_localhost_aborts`, explicit `169.254.169.254` target.
+    - Remove silent `except (ImportError, AttributeError): pass` in `test_ytdlp_networking_hook_integration` (`lines 505–516`).
+  - [ ] [app/api/v1/endpoints.py](file:///E:/MUSIC%20DOWNLODER/app/api/v1/endpoints.py#L422): Change `ErrorCode.PLAYLIST_TOO_LARGE.value` -> `ErrorCode.STORAGE_LIMIT_EXCEEDED.value` inside `retry_job_execution()` (matching `create_download_job()` at line `252`).
+  - [ ] [tests/test_library.py](file:///E:/MUSIC%20DOWNLODER/tests/test_library.py): Add focused assertion/test verifying `POST /api/v1/jobs/{job_id}/retry` returns `HTTP 400` (`STORAGE_LIMIT_EXCEEDED`) instead of `500 AttributeError` on `PlaylistQuotaExceededException` (using offline DNS mock only for that new retry unit test).
+- **Whole Tracked Files (`M`):**
+  - [ ] [app/core/security.py](file:///E:/MUSIC%20DOWNLODER/app/core/security.py) (Hunks `1–3`: `SEC-02` `safe_create_connection` + `SEC-03` `extract_client_ip` / CIDR trust)
+  - [ ] [app/db/repository.py](file:///E:/MUSIC%20DOWNLODER/app/db/repository.py) (Hunks `1–7`: `session_id` schema/migration/index + session-filtered queries)
+  - [ ] [tests/conftest.py](file:///E:/MUSIC%20DOWNLODER/tests/conftest.py) (Hunk `1`: `job_manager.rate_limiter.reset()`)
+  - [ ] [tests/test_api.py](file:///E:/MUSIC%20DOWNLODER/tests/test_api.py) (Hunks `1–3`: session cookies & `TRUSTED_PROXIES` isolation)
+  - [ ] [tests/test_library.py](file:///E:/MUSIC%20DOWNLODER/tests/test_library.py) (Hunks `1–8`: session cookies + `/retry` response check + `PlaylistQuotaExceededException` check)
+  - [ ] [tests/test_security.py](file:///E:/MUSIC%20DOWNLODER/tests/test_security.py) (Hunks `1–2` + restored cases)
+- **Untracked Files (`??`):**
+  - [ ] [app/core/session.py](file:///E:/MUSIC%20DOWNLODER/app/core/session.py)
+  - [ ] [tests/test_security_multiuser.py](file:///E:/MUSIC%20DOWNLODER/tests/test_security_multiuser.py)
+  - [ ] [tests/test_security_proxy_ip.py](file:///E:/MUSIC%20DOWNLODER/tests/test_security_proxy_ip.py)
+
+### 2. Required Manual Hunk Separation
+- [ ] [app/api/v1/endpoints.py](file:///E:/MUSIC%20DOWNLODER/app/api/v1/endpoints.py):
+  - **Stage full:** `Hunk 1`, `Hunk 2`, `Hunks 5–9`, `Hunk 11`, `Hunks 13–17`.
+  - **Edit hunk (`git add -p` -> `e`):** `Hunk 3` (**keep** `session_id`, omit `request_id`), `Hunk 4` (**keep** `session_id=session_id`, omit `request_id=request_id`), `Hunk 12` (**keep** `session_id=session_id` + line `422` `STORAGE_LIMIT_EXCEEDED` fix + return dict, omit `request_id=request_id`).
+  - **Skip:** `Hunk 10` (`request_id` -> `A4`).
+- [ ] [app/main.py](file:///E:/MUSIC%20DOWNLODER/app/main.py):
+  - **Edit hunk (`e`):** `Hunk 1` (**keep only** `from app.core.session import get_or_create_session_id, set_session_cookie`; leave single-line `setup_logging` import), `Hunk 3` (**omit** `correlation_id_middleware`; **keep** `session_id` & `set_session_cookie` in `security_and_robots_headers_middleware`).
+  - **Skip:** `Hunk 2` (`OPS-01` -> `A3`), `Hunk 4` (`LOG-01` -> `A4`).
+- [ ] [app/engine/ytdlp_engine.py](file:///E:/MUSIC%20DOWNLODER/app/engine/ytdlp_engine.py):
+  - **Stage full:** `Hunk 1`, `Hunk 2` (`SEC-02`). **Skip:** `Hunks 3–5` (`INF-01` -> `A3`).
+- [ ] [app/services/job_manager.py](file:///E:/MUSIC%20DOWNLODER/app/services/job_manager.py):
+  - **Stage full:** `Hunk 3` (`RateLimiter.reset`), `Hunk 4` (capacity prune), `Hunk 7`, `Hunk 9`, `Hunk 10` (`session_id` DB persist), `Hunk 21` (`get_job_info(..., session_id=...)`).
+  - **Edit hunk (`e`):** `Hunk 6` (**keep** `session_id: str | None = None,`, omit `request_id: str | None = None,`).
+  - **Skip:** `Hunks 1, 2, 5, 8, 11–20`.
+
+### 3. Dependencies on Earlier Commits
+- Depends strictly on `HEAD` `9913a28` (`SESSION_COOKIE_*`, `TRUSTED_PROXIES=[]` CIDR parser in `app/core/config.py`).
+
+### 4. Security & Regression Checks
+- Confirm cross-session access to `/jobs`, `/jobs/{id}`, `/retry`, `/cancel`, `/events`, and `/downloads/{id}/file` returns `404` with zero disclosure.
+- Confirm legacy `session_id IS NULL` rows are inaccessible to browser sessions.
+- Confirm `extract_client_ip()` ignores `X-Forwarded-For` when peer is not in `TRUSTED_PROXIES` (`[]` default).
+- Confirm `test_security.py` includes restored protocol/scheme, CGNAT, `[fec0::1]`, `.home`/`.corp`, redirect tests, and non-swallowed hook check.
+- Confirm no `request_id` / `OPS-01` / `INF-01` symbols leak into staged `endpoints.py` / `main.py` / `job_manager.py` diffs.
+
+### 5. Required Tests Before Proceeding (Run Against Clean `A1` Detached Worktree)
+```powershell
+git worktree add --detach ..\sonora-verify-a1 HEAD
+E:\MUSIC DOWNLODER\.venv\Scripts\python.exe -B -m pytest tests\test_preservation.py tests\test_security.py tests\test_security_proxy_ip.py tests\test_database.py tests\test_sanitizer.py tests\test_quota_enforcement.py tests\test_library.py tests\test_security_multiuser.py tests\test_api.py -q -p no:cacheprovider
+E:\MUSIC DOWNLODER\.venv\Scripts\python.exe -B -c "import app.main, app.api.v1.endpoints, app.services.job_manager; print('OK')"
+```
+- **Pass Criteria:** `100%` pass on `test_preservation`, restored `test_security`, `test_security_proxy_ip`, `test_database`, `test_sanitizer`, `test_quota_enforcement`, plus the new retry `PlaylistQuotaExceededException` test; `0` import/signature errors; only the `6` known `M17`-deferred offline DNS failures in `test_api` (`4`), `test_library` (`1`), `test_security_multiuser` (`1`). Clean up with `git worktree remove ..\sonora-verify-a1`.
+
+### 6. Rollback Precautions
+- **Before `git commit`:** Use `git reset HEAD -- <file>` to unstage without discarding working files; restore any edited hunk files from `<scratch>/phase_a_backup/`.
+- **After `git commit`:** If `A1` fails isolated worktree check, run `git reset --soft HEAD~1` (preserves working tree + index cleanly — never `git reset --hard`), fix staged subset, re-test, and re-commit.
+
+---
+
+## Commit `A2` — Reliability & Storage (`REL-01`, `CONC-01`, `DB-01`, `PERF-01` + `resolved_profile` Fix)
+
+### 1. Exact Files & Changes to Include
+- **Whole Remaining Tracked Files (`M`):**
+  - [app/db/database.py](file:///E:/MUSIC%20DOWNLODER/app/db/database.py) (Hunks `1–4`: `is_sqlite_busy_error` + `BEGIN IMMEDIATE` retry backoff [`DB-01`])
+  - [app/engine/janitor.py](file:///E:/MUSIC%20DOWNLODER/app/engine/janitor.py) (Hunks `1–11`: `safe_rmtree`, `_handle_remove_readonly`, `CONC-01` union active-ID guard)
+  - [app/engine/archive_packager.py](file:///E:/MUSIC%20DOWNLODER/app/engine/archive_packager.py) (Hunks `1–7`: `.zip.tmp` atomic staging, `reclaim_source_files=True`, cooperative cancel [`PERF-01`])
+  - [tests/test_archive_packager.py](file:///E:/MUSIC%20DOWNLODER/tests/test_archive_packager.py) (Hunk `1`: `No finalized (audio|media) tracks found`)
+- **Untracked Files (`??`):**
+  - [tests/test_reliability_disk.py](file:///E:/MUSIC%20DOWNLODER/tests/test_reliability_disk.py)
+  - [tests/test_concurrency_cancellation.py](file:///E:/MUSIC%20DOWNLODER/tests/test_concurrency_cancellation.py)
+  - [tests/test_concurrency_database.py](file:///E:/MUSIC%20DOWNLODER/tests/test_concurrency_database.py)
+  - [tests/test_archive_storage.py](file:///E:/MUSIC%20DOWNLODER/tests/test_archive_storage.py)
+
+### 2. Required Manual Hunk Separation
+- [ ] [app/services/job_manager.py](file:///E:/MUSIC%20DOWNLODER/app/services/job_manager.py):
+  - **Stage full:** `Hunk 1` (`errno`, `sqlite3` imports), `Hunk 2` (`is_disk_full_error()`), `Hunk 8` (`if resolved_profile == DownloadProfile.STANDARD...`), `Hunk 12` (`get_running_job_ids()`, `is_job_active()` — required by `janitor.py`!), `Hunks 16–18` (`DB-01` progress write coalescing + `TAGGING` DB update), `Hunks 19–20` (pre-ZIP `check_disk_space()` + `reclaim_source_files=True`).
+  - **CRITICAL — Intermediate Clean Rewrite Required for `Hunks 13–15` (`_run_job_with_retries`):** In working copy `Hunks 13–15`, `REL-01` (`if is_disk_full_error(exc): ... return`) sits indented *inside* `LOG-01`'s `try: ... finally: reset_request_id(token)` wrapper (`A4`). Temporarily write `_run_job_with_retries()` at original indentation with the `is_disk_full_error(exc)` branch and **without** `token = set_request_id(...)` / `try...finally`, stage & commit `A2`, then restore the full working copy of `job_manager.py` (so `A4` adds cleanly only the `LOG-01` wrapper!).
+  - **Skip:** `Hunk 5` (`JobContext.request_id`), `Hunk 6` `request_id` param, `Hunk 11` (`A4`).
+
+### 3. Dependencies on Earlier Commits
+- **Requires `A1`:** `tests/test_reliability_disk.py`, `test_concurrency_*`, and `job_manager.py` rely on `A1`'s `session_id` schema & `RateLimiter.reset()`.
+
+### 4. Security & Regression Checks
+- Confirm `janitor.py` checks `db_active_ids | job_manager.get_running_job_ids()` before deleting any workspace (`CONC-01`).
+- Confirm `is_disk_full_error()` aborts attempt `1` immediately on `ENOSPC`/`EDQUOT`/`WinError 112/39`/`SQLITE_FULL` while **not** catching `database is locked` (`SQLITE_BUSY` still retries cleanly).
+- Confirm `create_playlist_zip()` never exposes partial `.zip.tmp` files and cleans `.zip.tmp` on cancel/failure.
+- Confirm `_run_job_with_retries()` in `A2` compiles without referencing undefined `set_request_id`/`reset_request_id`.
+
+### 5. Required Tests Before Proceeding (Isolated Detached Worktree at `A2`)
+```powershell
+git worktree add --detach ..\sonora-verify-a2 HEAD
+E:\MUSIC DOWNLODER\.venv\Scripts\python.exe -B -m pytest tests\test_preservation.py tests\test_security.py tests\test_reliability_disk.py tests\test_concurrency_cancellation.py tests\test_concurrency_database.py tests\test_concurrency_wal.py tests\test_archive_storage.py tests\test_archive_packager.py tests\test_janitor.py tests\test_startup_recovery.py -q -p no:cacheprovider
+```
+- **Pass Criteria:** **100% pass** across every test above (`0` failures), then `git worktree remove ..\sonora-verify-a2` and restore full working copy of `job_manager.py` from `<scratch>/phase_a_backup/` so `A4` hunks remain intact.
+
+### 6. Rollback Precautions
+- Keep `<scratch>/phase_a_backup/app/services/job_manager.py` untouched before performing the temporary unindented rewrite of `Hunks 13–15`!
+- If `A2` fails worktree tests: `git reset --soft HEAD~1`, inspect/fix unindented `Hunks 13–15`, re-verify, then commit cleanly.
+
+---
+
+## Commit `A3` — Docker, Media & Configuration (`OPS-01`, `INF-01`, `MED-01` + `MED-03` WAV Test Fix)
+
+### 1. Exact Files & Changes to Include
+- **Whole Tracked Files (`M`):**
+  - [Dockerfile](file:///E:/MUSIC%20DOWNLODER/Dockerfile) (Hunks `1–3`: `gosu`, `docker-entrypoint.sh`, ownership/user setup [`OPS-01`])
+  - [docker-compose.yml](file:///E:/MUSIC%20DOWNLODER/docker-compose.yml) (Hunks `1–2`: named volume `sonora-data:/app/data` [`OPS-01`])
+  - [app/engine/audio_tagger.py](file:///E:/MUSIC%20DOWNLODER/app/engine/audio_tagger.py) (Hunks `1–2`: `_convert_webp_to_jpeg()` + `_tag_m4a()` WebP conversion [`MED-01`])
+  - [tests/test_audio_tagger.py](file:///E:/MUSIC%20DOWNLODER/tests/test_audio_tagger.py) (Hunk `1`: `mock_wave.add_tags.side_effect` fix)
+  - [tests/test_production_readiness.py](file:///E:/MUSIC%20DOWNLODER/tests/test_production_readiness.py) (Hunks `1–2`: `Dockerfile`, `docker-compose.yml`, `docker-entrypoint.sh` assertions [`OPS-01`])
+- **Untracked Files (`??`):**
+  - [docker-entrypoint.sh](file:///E:/MUSIC%20DOWNLODER/docker-entrypoint.sh) (`OPS-01`)
+  - [tests/test_infra_ytdlp_config.py](file:///E:/MUSIC%20DOWNLODER/tests/test_infra_ytdlp_config.py) (`INF-01`)
+  - [tests/test_audio_tagger_webp.py](file:///E:/MUSIC%20DOWNLODER/tests/test_audio_tagger_webp.py) (`MED-01`)
+
+### 2. Required Manual Hunk Separation
+- [ ] [app/main.py](file:///E:/MUSIC%20DOWNLODER/app/main.py):
+  - **Stage full:** `Hunk 2` (`@@ -32,7 +40,20 @@`: `.write_probe` volume permission check in `lifespan()` [`OPS-01`]).
+  - **Keep skipped (`A4`):** `Hunk 1`, `Hunk 3` top, `Hunk 4`.
+- [ ] [app/engine/ytdlp_engine.py](file:///E:/MUSIC%20DOWNLODER/app/engine/ytdlp_engine.py):
+  - **Stage remaining:** `Hunks 3, 4, 5` (`YTDLP_PROXY` + `YTDLP_COOKIES_PATH` in `build_ydl_options` & `extract_media_info` [`INF-01`], plus `opts: dict[str, Any]` type annotation). *(Completes `ytdlp_engine.py` cleanly!)*
+
+### 3. Dependencies on Earlier Commits
+- **Requires `HEAD 9913a28`:** Uses `pillow>=10.4.0`, `YTDLP_PROXY`, and `YTDLP_COOKIES_PATH` in `config.py`.
+- **Requires `A1`:** Uses `SEC-02` `ytdlp_engine.py` base (`Hunks 1–2`) cleanly beneath `INF-01` options.
+- **Requires `A2` (Hard Import Dependency):** [tests/test_infra_ytdlp_config.py:32](file:///E:/MUSIC%20DOWNLODER/tests/test_infra_ytdlp_config.py#L32) imports `is_disk_full_error` from `app.services.job_manager` (landed in `A2`).
+
+### 4. Security & Regression Checks
+- Confirm `docker-entrypoint.sh` drops privileges via `exec gosu sonora` (`UID 1000`), sets `chmod 750 /app/data`, and has zero `chmod 777` or `privileged: true`.
+- Confirm legacy `YTDLP_COOKIES_PATH` raises `FileNotFoundError` when configured to a missing path and stays untouched without auto-extracting browser cookies.
+- Confirm Pillow WebP conversion handles RGBA/LA transparency compositing onto RGB JPEG cleanly in memory without disk scratch leaks.
+- Confirm `ffmpeg.exe` and `app.py` hashes remain unchanged.
+
+### 5. Required Tests Before Proceeding (Isolated Detached Worktree at `A3`)
+```powershell
+git worktree add --detach ..\sonora-verify-a3 HEAD
+E:\MUSIC DOWNLODER\.venv\Scripts\python.exe -B -m pytest tests\test_preservation.py tests\test_production_readiness.py tests\test_infra_ytdlp_config.py tests\test_audio_tagger.py tests\test_audio_tagger_webp.py tests\test_ytdlp_engine.py tests\test_metadata_service.py tests\test_ffmpeg_locator.py -q -p no:cacheprovider
+```
+- **Pass Criteria:** **100% pass** across all `8` test files (`0` failures), then `git worktree remove ..\sonora-verify-a3`.
+
+### 6. Rollback Precautions
+- Check `git diff --cached` before committing `A3` to ensure `app/main.py` stages ONLY `Hunk 2` (no half-edited `LOG-01` hunks).
+- If worktree tests fail, run `git reset --soft HEAD~1`, fix index, and re-verify cleanly.
+
+---
+
+## Commit `A4` — Frontend & Observability (`UI-01`, `LOG-01`, Phase 6 `test_frontend` & `test_job_manager`)
+
+### 1. Exact Files & Changes to Include
+- **Whole Tracked Files (`M`):**
+  - [app/core/logging.py](file:///E:/MUSIC%20DOWNLODER/app/core/logging.py) (Hunks `1–2`: `ContextVar` request ID, `is_valid_request_id`, `CorrelationIdFilter`, `sonora` logger [`LOG-01`])
+  - [app/static/js/app.js](file:///E:/MUSIC%20DOWNLODER/app/static/js/app.js) (Hunks `1–13`: `debounce(250)`, `AbortController`, `searchGeneration` [`UI-01`])
+  - [tests/test_frontend.py](file:///E:/MUSIC%20DOWNLODER/tests/test_frontend.py) (Hunks `1–2`: Phase 6 legal modal markup/button assertions)
+  - [tests/test_job_manager.py](file:///E:/MUSIC%20DOWNLODER/tests/test_job_manager.py) (Hunks `1–2`: `DownloadProfile` import + `TestProfileAndCorrelationPropagation` covering `resolved_profile` [`A2`] & `request_id` [`LOG-01`])
+- **Remaining Modified Tracked Files (Now 100% Cleanly Added Whole):**
+  - [app/main.py](file:///E:/MUSIC%20DOWNLODER/app/main.py) (remaining `Hunk 1` logging imports, `Hunk 3` top `correlation_id_middleware`, `Hunk 4` `global_exception_handler` `request_id`)
+  - [app/api/v1/endpoints.py](file:///E:/MUSIC%20DOWNLODER/app/api/v1/endpoints.py) (remaining `request_id` wiring in `Hunks 3, 4, 10, 12`)
+  - [app/services/job_manager.py](file:///E:/MUSIC%20DOWNLODER/app/services/job_manager.py) (remaining `Hunk 5` `JobContext.request_id`, `Hunk 6` `request_id` param, `Hunk 11` context init, `Hunks 13–15` `set_request_id`/`try...finally`/`reset_request_id` wrapper)
+- **Untracked Files (`??`):**
+  - [tests/test_frontend_search_debounce.py](file:///E:/MUSIC%20DOWNLODER/tests/test_frontend_search_debounce.py) (`UI-01`)
+  - [tests/test_correlation_id_logging.py](file:///E:/MUSIC%20DOWNLODER/tests/test_correlation_id_logging.py) (`LOG-01`)
+
+### 2. Required Manual Hunk Separation
+- **None** if working copies of `app/main.py`, `app/api/v1/endpoints.py`, and `app/services/job_manager.py` were restored from `<scratch>/phase_a_backup/` after `A2`: every remaining source/test hunk across the entire codebase belongs in `A4`, so staging remaining code/test diffs leaves **zero** code/test modifications uncommitted!
+
+### 3. Dependencies on Earlier Commits
+- **Requires `A1` + `A2` + `A3`:** `LOG-01` attaches `request_id` alongside `A1`'s `session_id` across `endpoints.py`/`main.py`/`job_manager.py`, wraps `A2`'s `REL-01` retry block in `job_manager.py`, preserves `A3`'s `.write_probe` in `main.py`, and `tests/test_job_manager.py` tests both `A2` (`resolved_profile`) and `A4` (`request_id`).
+
+### 4. Security & Regression Checks
+- Confirm `is_valid_request_id()` rejects `\r`, `\n`, `\x00`, `\x1b` log-injection headers and enforces `^[a-zA-Z0-9_-]{8,64}$`.
+- Confirm worker threads always reset `ContextVar` in `finally:` so correlation IDs never leak across pooled tasks (`test_19`, `test_20`).
+- Confirm `app.js` handles `AbortError` silently without triggering false error banners or stale list overwrites.
+- Confirm `endpoints.py:422` (`A1` bugfix) and restored `test_security.py` coverage remain intact (compare `git diff A3..A4` has zero accidental reversions!).
+
+### 5. Required Tests Before Proceeding (Isolated Detached Worktree at `A4`)
+```powershell
+git worktree add --detach ..\sonora-verify-a4 HEAD
+E:\MUSIC DOWNLODER\.venv\Scripts\python.exe -B -m pytest tests\test_frontend_search_debounce.py tests\test_job_manager.py tests\test_preservation.py tests\test_security.py -q -p no:cacheprovider
+E:\MUSIC DOWNLODER\.venv\Scripts\python.exe -B -m pytest tests -q -p no:cacheprovider
+```
+- **Pass Criteria:**
+  - `test_frontend_search_debounce.py`, `test_job_manager.py`, `test_preservation.py`, restored `test_security.py`, and `18/20` tests in `test_correlation_id_logging.py` pass (`100%` pass on `test_job_manager.py` & `test_frontend_search_debounce.py`).
+  - Full suite matches **verified Phase A baseline (`278`+ restored security tests passing, exact same `15` known `M17`-deferred failures, zero new regressions)**, then `git worktree remove ..\sonora-verify-a4`.
+
+### 6. Rollback Precautions
+- Because `A4` resolves all remaining code/test diffs, ensure `<scratch>/phase_a_backup/` has exact pre-Option-A copies before committing so any partial fix or rollback via `git reset --soft HEAD~1` preserves 100% original code.
+
+---
+
+## Commit `A5` — Documentation & Finalization
+
+### 1. Exact Files & Changes to Include
+- **Pre-Commit Doc Reconciliation (Authorized Before Staging `A5`):**
+  - [ ] [STATE.md](file:///E:/MUSIC%20DOWNLODER/STATE.md): Update stale header (`lines 3, 7`) from `Nuclear Audit Repair #9 (MED-01 COMPLETED)` -> `#12 (LOG-01 COMPLETED)` / `Phase A Finalized (`M02–M15` historical baseline reconciled as UNVERIFIED; Option A `A1–A5` complete)` so it matches [CHANGELOG.md](file:///E:/MUSIC%20DOWNLODER/CHANGELOG.md) and [ROADMAP.md](file:///E:/MUSIC%20DOWNLODER/docs/roadmap/ROADMAP.md).
+- **Whole Tracked Files (`M`):**
+  - [ ] [CHANGELOG.md](file:///E:/MUSIC%20DOWNLODER/CHANGELOG.md) (`Hunk 1`: `[4.1.0-sec01]`–`[4.12.0-log01]`)
+  - [ ] [STATE.md](file:///E:/MUSIC%20DOWNLODER/STATE.md) (reconciled header + Nuclear Repair Matrix)
+- **Untracked Documentation Files (`??` — `23` files):**
+  - **Audit & Repair Reports (`14`):** `NUCLEAR_PRODUCTION_AUDIT.md`, `NUCLEAR_AUDIT_RECONCILIATION.md`, `REPAIR_CONC_01_WINDOWS_FILE_LOCK.md`, `REPAIR_DB_01_SQLITE_CONTENTION.md`, `REPAIR_INF_01_YOUTUBE_DEPLOYMENT.md`, `REPAIR_LOG_01_CORRELATION_ID_OBSERVABILITY.md`, `REPAIR_MED_01_WEBP_M4A_ARTWORK.md`, `REPAIR_OPS_01_DOCKER_PERMISSIONS.md`, `REPAIR_PERF_01_PLAYLIST_ARCHIVE_STORAGE.md`, `REPAIR_REL_01_DISK_FULL.md`, `REPAIR_SEC_01_SESSION_OWNERSHIP.md`, `REPAIR_SEC_02_SSRF_DNS_REBINDING.md`, `REPAIR_SEC_03_PROXY_CLIENT_IP_HARDENING.md`, `REPAIR_UI_01_SEARCH_DEBOUNCE_ABORT.md`.
+  - **Root Governance, Architecture & Stack (`5`):** `PROJECT_MASTER.md`, `DEVELOPMENT_RULES.md`, `PRODUCT_VISION.md`, `ARCHITECTURE.md`, `TECH_STACK.md`.
+  - **Batch 03 Roadmap & Repository Plan (`4`):** [docs/roadmap/ROADMAP.md](file:///E:/MUSIC%20DOWNLODER/docs/roadmap/ROADMAP.md), [docs/roadmap/PHASE_B.md](file:///E:/MUSIC%20DOWNLODER/docs/roadmap/PHASE_B.md), [docs/roadmap/BATCH_01.md](file:///E:/MUSIC%20DOWNLODER/docs/roadmap/BATCH_01.md), [docs/repositories/INTEGRATION_PLAN.md](file:///E:/MUSIC%20DOWNLODER/docs/repositories/INTEGRATION_PLAN.md).
+- **Explicitly Excluded:** [test_probe.txt](file:///E:/MUSIC%20DOWNLODER/test_probe.txt) remains untracked/untouched.
+
+### 2. Required Manual Hunk Separation
+- **None.** All code/test files were finalized cleanly in `A1–A4`; stage only the `2` documentation files and `23` documentation paths explicitly by name (never `git add -A` so `test_probe.txt` and any stray scratch artifacts are never staged!).
+
+### 3. Dependencies on Earlier Commits
+- **Requires `A1–A4`:** Documentation claims in `STATE.md`, `CHANGELOG.md`, `ARCHITECTURE.md`, and `ROADMAP.md` become truthful at `HEAD` only after `A1–A4` are committed.
+
+### 4. Security & Regression Checks
+- Confirm **zero** source code, `.env`, cookies, or `test_probe.txt` changes enter `A5`.
+- Confirm `test_preservation.py` passes (`4/4`) and `test_probe.txt` size (`4` bytes) + SHA256 (`9f86d081...`) remain unchanged.
+- Confirm `git status --short --branch -uall` shows `0` modified tracked files and **only** `?? test_probe.txt` remaining untracked.
+
+### 5. Required Tests Before Proceeding
+```powershell
+E:\MUSIC DOWNLODER\.venv\Scripts\python.exe -B -m pytest tests\test_preservation.py -q -p no:cacheprovider
+& "C:\Program Files\Git\cmd\git.exe" -C "E:\MUSIC DOWNLODER" status --short --branch -uall
+& "C:\Program Files\Git\cmd\git.exe" -C "E:\MUSIC DOWNLODER" log --oneline -n 7
+```
+- **Pass Criteria:** `4 passed` on preservation suite, clean working tree except `?? test_probe.txt`, `5` clean commits (`A1–A5`) ahead of `origin/master` (`9913a28`). Note: `ruff check` & full `293`-test cleanup execute next per `M17`, and **push** awaits explicit owner approval + `migration/push_part.py` decision (`DEVELOPMENT_RULES.md §10`).
+
+### 6. Rollback Precautions
+- Verify `git diff --cached --name-only` contains only the `25` `.md` paths before committing.
+- If a documentation edit is missed, `git reset --soft HEAD~1` preserves all files cleanly for amendment prior to any push.
+- Once verified and owner-approved, remove `<scratch>/phase_a_backup/` only after confirming `git log` / integrity checks pass.
+
+---
+
+**Checklist complete and halted.** Awaiting your explicit authorization before creating the backup snapshot, restoring `tests/test_security.py`, applying the `ErrorCode` fix, updating `STATE.md`, and executing commits `A1` through `A5`.
