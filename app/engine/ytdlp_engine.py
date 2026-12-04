@@ -22,7 +22,9 @@ from app.core.config import settings
 from app.core.constants import (
     AudioFormat,
     DownloadProfile,
+    VideoContainer,
     parse_and_validate_audio_target,
+    parse_and_validate_video_target,
 )
 from app.core.security import (
     InvalidURLException,
@@ -358,6 +360,40 @@ class DownloadCancelledException(Exception):
     """Raised when a download task is cooperatively cancelled via threading.Event."""
 
 
+class MediaLimitExceededException(ValueError):
+    """Raised when media duration or filesize exceeds configured M28 limits."""
+
+
+_VIDEO_CONTAINER_VALUES: frozenset[str] = frozenset(c.value for c in VideoContainer)
+
+_SAFE_FFMPEG_POSTPROCESSOR_ARGS: dict[str, list[str]] = {
+    "extractaudio+ffmpeg_i": ["-protocol_whitelist", "file,pipe"],
+    "thumbnailsconvertor+ffmpeg_i": ["-protocol_whitelist", "file,pipe"],
+    "merger+ffmpeg_i": ["-protocol_whitelist", "file,pipe"],
+    "videoremuxer+ffmpeg_i": ["-protocol_whitelist", "file,pipe"],
+}
+
+
+def _build_video_format_selector(container: str, max_height: int | None) -> str:
+    """Builds container-specific yt-dlp format selector capped at max_height (M21)."""
+    h_filter = f"[height<={max_height}]" if max_height is not None else ""
+    if container == VideoContainer.MP4.value:
+        if not h_filter:
+            return "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
+        return (
+            f"bestvideo{h_filter}[ext=mp4]+bestaudio[ext=m4a]/"
+            f"bestvideo{h_filter}+bestaudio/best{h_filter}"
+        )
+    if container == VideoContainer.WEBM.value:
+        return (
+            f"bestvideo{h_filter}[ext=webm]+bestaudio[ext=webm]/"
+            f"bestvideo{h_filter}+bestaudio/best{h_filter}"
+        )
+    if container == VideoContainer.MKV.value:
+        return f"bestvideo{h_filter}+bestaudio/best{h_filter}"
+    raise ValueError(f"Unsupported video container: {container!r}")
+
+
 @dataclass
 class ProgressEvent:
     """Normalized progress update for consumption by job managers and future SSE."""
@@ -395,14 +431,26 @@ def build_ydl_options(
     cancel_event: threading.Event | None = None,
     profile: DownloadProfile | str | None = None,
     quality: str | None = None,
+    video_container: VideoContainer | str | None = None,
+    video_resolution: int | str | None = None,
+    available_heights: list[int] | None = None,
+    max_filesize_bytes: int | None = None,
+    max_duration_seconds: int | None = None,
 ) -> dict[str, Any]:
     """Assembles safe, deterministic yt-dlp options.
 
-    Configures audio/video extraction, output templates, progress hooks, and cancellation checks.
+    Configures audio/video extraction, resolution caps, FFmpeg protocol whitelisting,
+    filesize/duration bounds, progress hooks, and cancellation checks.
     """
     ffmpeg_bin = get_ffmpeg_path()
     format_str = (
         target_format.value if isinstance(target_format, AudioFormat) else str(target_format)
+    )
+    filesize_limit = (
+        settings.MAX_FILESIZE_BYTES if max_filesize_bytes is None else max_filesize_bytes
+    )
+    duration_limit = (
+        settings.MAX_DURATION_SECONDS if max_duration_seconds is None else max_duration_seconds
     )
 
     # Isolated scratchpad template
@@ -415,38 +463,48 @@ def build_ydl_options(
         if cancel_event and cancel_event.is_set():
             raise DownloadCancelledException(f"Job '{job_id}' was cancelled by user.")
 
-        if d.get("status") == "downloading" and progress_callback:
-            track_total = d.get("total_bytes") or d.get("total_bytes_estimate") or 1
-            track_downloaded = d.get("downloaded_bytes", 0)
-            track_percent = min(100.0, (track_downloaded / track_total) * 100.0)
-
-            info_dict = d.get("info_dict", {}) or {}
-            playlist_index = info_dict.get("playlist_index") or 1
-            n_entries = info_dict.get("n_entries") or 1
-
-            if is_playlist and n_entries > 1:
-                percent = min(
-                    100.0, round(((playlist_index - 1) * 100.0 + track_percent) / n_entries, 1)
+        if d.get("status") == "downloading":
+            raw_total = d.get("total_bytes")
+            track_downloaded = int(d.get("downloaded_bytes", 0) or 0)
+            if filesize_limit > 0 and (
+                track_downloaded > filesize_limit
+                or (isinstance(raw_total, int | float) and raw_total > filesize_limit)
+            ):
+                raise MediaLimitExceededException(
+                    f"Download exceeds maximum allowed filesize of {filesize_limit} bytes."
                 )
-            else:
-                percent = min(100.0, round(track_percent, 1))
 
-            speed = float(d.get("speed") or 0.0)
-            eta = int(d.get("eta") or 0)
-            filename = Path(d.get("filename", "")).name
-            track_title = info_dict.get("title") or filename
+            if progress_callback:
+                track_total = raw_total or d.get("total_bytes_estimate") or 1
+                track_percent = min(100.0, (track_downloaded / track_total) * 100.0)
 
-            event = ProgressEvent(
-                job_id=job_id,
-                stage="downloading",
-                percent=percent,
-                speed_bytes=speed,
-                eta_seconds=eta,
-                current_track=track_title,
-                track_index=playlist_index if is_playlist else None,
-                total_tracks=n_entries if is_playlist else None,
-            )
-            progress_callback(event)
+                info_dict = d.get("info_dict", {}) or {}
+                playlist_index = info_dict.get("playlist_index") or 1
+                n_entries = info_dict.get("n_entries") or 1
+
+                if is_playlist and n_entries > 1:
+                    percent = min(
+                        100.0, round(((playlist_index - 1) * 100.0 + track_percent) / n_entries, 1)
+                    )
+                else:
+                    percent = min(100.0, round(track_percent, 1))
+
+                speed = float(d.get("speed") or 0.0)
+                eta = int(d.get("eta") or 0)
+                filename = Path(d.get("filename", "")).name
+                track_title = info_dict.get("title") or filename
+
+                event = ProgressEvent(
+                    job_id=job_id,
+                    stage="downloading",
+                    percent=percent,
+                    speed_bytes=speed,
+                    eta_seconds=eta,
+                    current_track=track_title,
+                    track_index=playlist_index if is_playlist else None,
+                    total_tracks=n_entries if is_playlist else None,
+                )
+                progress_callback(event)
 
     def _postprocessor_hook(d: dict[str, Any]) -> None:
         if cancel_event and cancel_event.is_set():
@@ -481,13 +539,21 @@ def build_ydl_options(
             except ValueError as exc:
                 raise ValueError(f"Unsupported download profile: {profile!r}") from exc
 
-    # Explicit non-default formats or custom bitrates must never be
+    # Explicit non-default formats or video container overrides must never be
     # silently overridden by the default STANDARD profile.
     if prof_enum == DownloadProfile.STANDARD and (
-        format_norm not in ("", "mp3_320", "mp3")
+        video_container is not None
+        or format_norm not in ("", "mp3_320", "mp3")
         or quality_norm in ("128", "192", "256", "v0", "0")
     ):
         prof_enum = None
+
+    if prof_enum in (DownloadProfile.AUDIOPHILE, DownloadProfile.SPACE_SAVER) and (
+        video_container is not None
+    ):
+        raise ValueError(
+            f"Video container '{video_container}' is incompatible with profile '{prof_enum.value}'."
+        )
 
     # Format selection and postprocessors
     postprocessors: list[dict[str, Any]] = []
@@ -502,6 +568,23 @@ def build_ydl_options(
     )
 
     merge_output_format: str | None = None
+
+    def _resolve_video_selection(default_container: str) -> tuple[str, str]:
+        chosen_cont: VideoContainer | str = (
+            video_container
+            if video_container is not None
+            else (format_norm if format_norm in _VIDEO_CONTAINER_VALUES else default_container)
+        )
+        if video_resolution is not None:
+            chosen_res: int | str | None = video_resolution
+        elif quality_norm in (None, "", "best", "auto", "native", "lossless", "320"):
+            chosen_res = None
+        else:
+            chosen_res = quality_norm
+        cont, max_h = parse_and_validate_video_target(
+            chosen_cont, chosen_res, available_heights=available_heights
+        )
+        return _build_video_format_selector(cont, max_h), cont
 
     if prof_enum == DownloadProfile.AUDIOPHILE:
         if format_norm not in ("", "mp3_320", "mp3", "flac", "flac_auto"):
@@ -538,13 +621,18 @@ def build_ydl_options(
             }
         )
     elif prof_enum == DownloadProfile.RAW_VIDEO:
-        if format_norm not in ("", "mp3_320", "mp3", "mp4"):
+        if format_norm not in ("", "mp3_320", "mp3", "mp4", "mkv", "webm"):
             raise ValueError(
                 f"Format '{format_str}' is incompatible with profile 'raw_video'."
             )
-        format_selector = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
-        merge_output_format = "mp4"
+        format_selector, merge_output_format = _resolve_video_selection(VideoContainer.MP4.value)
+    elif video_container is not None or format_norm in _VIDEO_CONTAINER_VALUES:
+        format_selector, merge_output_format = _resolve_video_selection(VideoContainer.MP4.value)
     else:
+        if video_resolution is not None:
+            raise ValueError(
+                f"Video resolution '{video_resolution}' requires a video container target."
+            )
         # Strict validation across all 7 codecs and selectable bitrates (M19/M20)
         base_codec, norm_q, _ = parse_and_validate_audio_target(target_format, quality)
         format_selector = "bestaudio/best"
@@ -608,8 +696,9 @@ def build_ydl_options(
                 ogg_pp["preferredquality"] = norm_q
             postprocessors.append(ogg_pp)
         elif base_codec == "mp4":
-            format_selector = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
-            merge_output_format = "mp4"
+            format_selector, merge_output_format = _resolve_video_selection(
+                VideoContainer.MP4.value
+            )
 
     opts: dict[str, Any] = {
         "format": format_selector,
@@ -628,7 +717,43 @@ def build_ydl_options(
         "progress_hooks": [_progress_hook],
         "postprocessor_hooks": [_postprocessor_hook],
         "postprocessors": postprocessors,
+        "postprocessor_args": {k: list(v) for k, v in _SAFE_FFMPEG_POSTPROCESSOR_ARGS.items()},
     }
+
+    if filesize_limit > 0:
+        opts["max_filesize"] = filesize_limit
+
+    if duration_limit > 0 or filesize_limit > 0:
+        def _media_limits_filter(
+            info_dict: dict[str, Any], incomplete: bool = False
+        ) -> str | None:
+            if incomplete:
+                return None
+            raw_duration = info_dict.get("duration")
+            if (
+                duration_limit > 0
+                and isinstance(raw_duration, int | float)
+                and not isinstance(raw_duration, bool)
+                and raw_duration > duration_limit
+            ):
+                return (
+                    f"Media duration ({int(raw_duration)}s) exceeds maximum limit "
+                    f"of {duration_limit}s."
+                )
+            raw_size = info_dict.get("filesize") or info_dict.get("filesize_approx")
+            if (
+                filesize_limit > 0
+                and isinstance(raw_size, int | float)
+                and not isinstance(raw_size, bool)
+                and raw_size > filesize_limit
+            ):
+                return (
+                    f"Media filesize ({int(raw_size)} bytes) exceeds maximum limit "
+                    f"of {filesize_limit} bytes."
+                )
+            return None
+
+        opts["match_filter"] = _media_limits_filter
 
     if merge_output_format:
         opts["merge_output_format"] = merge_output_format
@@ -665,6 +790,11 @@ def execute_download(
     cancel_event: threading.Event | None = None,
     profile: DownloadProfile | str | None = None,
     quality: str | None = None,
+    video_container: VideoContainer | str | None = None,
+    video_resolution: int | str | None = None,
+    available_heights: list[int] | None = None,
+    max_filesize_bytes: int | None = None,
+    max_duration_seconds: int | None = None,
 ) -> dict[str, Any]:
     """Executes media extraction and download within an isolated scratchpad.
 
@@ -686,6 +816,11 @@ def execute_download(
         cancel_event=cancel_event,
         profile=profile,
         quality=quality,
+        video_container=video_container,
+        video_resolution=video_resolution,
+        available_heights=available_heights,
+        max_filesize_bytes=max_filesize_bytes,
+        max_duration_seconds=max_duration_seconds,
     )
 
     with yt_dlp.YoutubeDL(opts) as ydl:
