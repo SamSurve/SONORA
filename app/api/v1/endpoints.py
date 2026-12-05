@@ -8,9 +8,10 @@ import asyncio
 import json
 import logging
 import math
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterator
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse, StreamingResponse
@@ -23,12 +24,19 @@ from app.core.constants import (
     ErrorCode,
     JobStatus,
 )
-from app.core.security import InvalidURLException, SSRFSecurityException
+from app.core.security import (
+    InvalidURLException,
+    SSRFSecurityException,
+    extract_client_ip,
+    parse_http_range,
+)
+from app.core.session import get_or_create_session_id
 from app.db.database import get_db_read
 from app.db.repository import get_job, get_tracks_for_job, list_jobs_paginated
 from app.engine.ytdlp_engine import ProgressEvent
 from app.models.metadata import MetadataOverride
 from app.services.job_manager import (
+    InvalidFormatException,
     JobManager,
     PlaylistQuotaExceededException,
     RateLimitExceededException,
@@ -47,27 +55,6 @@ def get_job_manager() -> JobManager:
     return job_manager
 
 
-def extract_client_ip(request: Request) -> str:
-    """Extracts client IP address respecting trusted reverse proxies (HIGH-07).
-
-    If connecting host is listed in settings.TRUSTED_PROXIES, inspects the
-    X-Forwarded-For or X-Real-IP headers to determine the originating client IP.
-    Otherwise, returns the direct socket peer address.
-    """
-    peer_ip = request.client.host if request.client else "unknown"
-    if peer_ip in settings.TRUSTED_PROXIES:
-        forwarded_for = request.headers.get("x-forwarded-for")
-        if forwarded_for:
-            client_candidate = forwarded_for.split(",")[0].strip()
-            if client_candidate:
-                return client_candidate
-        x_real_ip = request.headers.get("x-real-ip")
-        if x_real_ip and x_real_ip.strip():
-            return x_real_ip.strip()
-
-    return peer_ip
-
-
 class MetadataRequest(BaseModel):
     """Payload for pre-download metadata inspection."""
 
@@ -81,9 +68,12 @@ class JobSubmitRequest(BaseModel):
     url: str = Field(..., description="Target media URL")
     format: str = Field(default="mp3_320", description="Selected audio format code")
     quality: str = Field(default="320", description="Quality selection string")
-    profile: DownloadProfile | str = Field(
+    profile: DownloadProfile | str | None = Field(
         default=DownloadProfile.STANDARD,
-        description="Download profile (audiophile, standard, space_saver, raw_video)",
+        description=(
+            "Download profile (audiophile, standard, space_saver, raw_video, "
+            "or null/custom for explicit formats)"
+        ),
     )
     is_playlist: bool = Field(default=False, description="Whether job is a playlist")
     selected_indices: list[int] | None = Field(
@@ -117,11 +107,17 @@ class JobSubmitRequest(BaseModel):
 
     @field_validator("profile", mode="before")
     @classmethod
-    def validate_profile(cls, v: Any) -> DownloadProfile:
+    def validate_profile(cls, v: Any) -> DownloadProfile | str | None:
+        if v is None:
+            return None
         if isinstance(v, DownloadProfile):
             return v
         if isinstance(v, str):
             val = v.strip().lower()
+            if not val:
+                return None
+            if val == "custom":
+                return "custom"
             try:
                 return DownloadProfile(val)
             except ValueError:
@@ -227,20 +223,29 @@ async def create_download_job(payload: JobSubmitRequest, request: Request) -> di
         )
 
     client_ip = extract_client_ip(request)
+    session_id, _ = get_or_create_session_id(request)
+    request_id = getattr(request.state, "request_id", None)
     manager = get_job_manager()
+
+    fields_set = payload.model_fields_set
+    explicit_format = payload.format if "format" in fields_set else None
+    explicit_quality = payload.quality if "quality" in fields_set else None
+    explicit_profile = payload.profile if "profile" in fields_set else None
 
     try:
         job_id = manager.submit_job(
             url=payload.url,
-            target_format=payload.format,
-            quality=payload.quality,
-            profile=payload.profile,
+            target_format=explicit_format,
+            quality=explicit_quality,
+            profile=explicit_profile,
             is_playlist=payload.is_playlist,
             selected_indices=payload.selected_indices,
             title=payload.title,
             client_id=client_ip,
             metadata_overrides=payload.metadata_overrides,
             track_overrides=payload.track_overrides,
+            session_id=session_id,
+            request_id=request_id,
         )
         return {
             "status": "success",
@@ -283,6 +288,14 @@ async def create_download_job(payload: JobSubmitRequest, request: Request) -> di
                 "message": str(e),
             },
         ) from e
+    except InvalidFormatException as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": ErrorCode.INVALID_FORMAT.value,
+                "message": str(e),
+            },
+        ) from e
     except Exception as e:
         logger.error("Failed to submit download job: %s", e)
         raise HTTPException(
@@ -296,13 +309,15 @@ async def create_download_job(payload: JobSubmitRequest, request: Request) -> di
 
 @router.get("/jobs")
 async def list_download_jobs(
+    request: Request,
     page: int = 1,
     page_size: int = 20,
     status: str | None = None,
     profile: str | None = None,
     q: str | None = None,
 ) -> dict[str, Any]:
-    """Returns a paginated list of download jobs with optional status, profile, and search filters."""
+    """Returns a paginated list of download jobs scoped strictly to the calling session."""
+    session_id, _ = get_or_create_session_id(request)
     if page < 1:
         page = 1
     if page_size < 1:
@@ -320,6 +335,7 @@ async def list_download_jobs(
             status=status,
             profile=profile,
             search_query=q,
+            session_id=session_id,
         )
 
     formatted_items = [_format_job_response(item) for item in items]
@@ -342,10 +358,11 @@ async def list_download_jobs(
 
 
 @router.get("/jobs/{job_id}")
-async def get_job_status(job_id: str) -> dict[str, Any]:
-    """Retrieves current job status, progress, speed, ETA, and track details."""
+async def get_job_status(job_id: str, request: Request) -> dict[str, Any]:
+    """Retrieves current job status, progress, speed, ETA, and track details for session owner."""
+    session_id, _ = get_or_create_session_id(request)
     with get_db_read() as conn:
-        job = get_job(conn, job_id)
+        job = get_job(conn, job_id, session_id=session_id)
         if not job:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -360,9 +377,10 @@ async def get_job_status(job_id: str) -> dict[str, Any]:
 
 @router.post("/jobs/{job_id}/retry")
 async def retry_job_execution(job_id: str, request: Request) -> dict[str, Any]:
-    """Requeues a failed, cancelled, or completed job with its original parameters."""
+    """Requeues a failed, cancelled, or completed job belonging to the calling session."""
+    session_id, _ = get_or_create_session_id(request)
     with get_db_read() as conn:
-        job = get_job(conn, job_id)
+        job = get_job(conn, job_id, session_id=session_id)
         if not job:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -387,6 +405,7 @@ async def retry_job_execution(job_id: str, request: Request) -> dict[str, Any]:
         )
 
     client_ip = extract_client_ip(request)
+    request_id = getattr(request.state, "request_id", None)
     manager = get_job_manager()
 
     selected_indices = (
@@ -396,7 +415,7 @@ async def retry_job_execution(job_id: str, request: Request) -> dict[str, Any]:
     )
 
     try:
-        new_job = manager.submit_job(
+        new_job_id = manager.submit_job(
             url=job["url"],
             target_format=job["format"],
             quality=job["quality"],
@@ -404,9 +423,19 @@ async def retry_job_execution(job_id: str, request: Request) -> dict[str, Any]:
             is_playlist=bool(job.get("is_playlist", 0)),
             selected_indices=selected_indices,
             title=job.get("title"),
-            client_ip=client_ip,
+            client_id=client_ip,
+            session_id=session_id,
+            request_id=request_id,
         )
-        return {"status": "success", "data": new_job}
+        return {
+            "status": "success",
+            "data": {
+                "id": new_job_id,
+                "job_id": new_job_id,
+                "title": job.get("title"),
+                "status": JobStatus.QUEUED.value,
+            },
+        }
     except RateLimitExceededException as e:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -415,7 +444,7 @@ async def retry_job_execution(job_id: str, request: Request) -> dict[str, Any]:
     except PlaylistQuotaExceededException as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail={"code": ErrorCode.PLAYLIST_TOO_LARGE.value, "message": str(e)},
+            detail={"code": ErrorCode.STORAGE_LIMIT_EXCEEDED.value, "message": str(e)},
         ) from e
     except StorageLimitExceededException as e:
         raise HTTPException(
@@ -432,6 +461,14 @@ async def retry_job_execution(job_id: str, request: Request) -> dict[str, Any]:
                 "message": str(e),
             },
         ) from e
+    except InvalidFormatException as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": ErrorCode.INVALID_FORMAT.value,
+                "message": str(e),
+            },
+        ) from e
     except Exception as e:
         logger.error("Failed to retry download job '%s': %s", job_id, e)
         raise HTTPException(
@@ -445,19 +482,19 @@ async def retry_job_execution(job_id: str, request: Request) -> dict[str, Any]:
 
 
 @router.post("/jobs/{job_id}/cancel")
-async def cancel_job_execution(job_id: str) -> dict[str, Any]:
-    """Cancels a queued or actively downloading job."""
+async def cancel_job_execution(job_id: str, request: Request) -> dict[str, Any]:
+    """Cancels a queued or actively downloading job belonging to the calling session."""
+    session_id, _ = get_or_create_session_id(request)
+    with get_db_read() as conn:
+        job = get_job(conn, job_id, session_id=session_id)
+    if not job:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": ErrorCode.JOB_NOT_FOUND.value, "message": "Job not found"},
+        )
+
     manager = get_job_manager()
-    success = manager.cancel_job(job_id)
-    if not success:
-        # Check if job exists in DB
-        with get_db_read() as conn:
-            job = get_job(conn, job_id)
-        if not job:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail={"code": ErrorCode.JOB_NOT_FOUND.value, "message": "Job not found"},
-            )
+    manager.cancel_job(job_id)
     return {
         "status": "success",
         "data": {
@@ -469,7 +506,17 @@ async def cancel_job_execution(job_id: str) -> dict[str, Any]:
 
 @router.get("/jobs/{job_id}/events")
 async def stream_job_events(job_id: str, request: Request) -> StreamingResponse:
-    """Server-Sent Events (SSE) streaming progress and status events."""
+    """Server-Sent Events (SSE) streaming progress and status events for session owner."""
+    session_id, _ = get_or_create_session_id(request)
+    # Strict pre-flight authorization before opening the SSE stream
+    with get_db_read() as conn:
+        job = get_job(conn, job_id, session_id=session_id)
+    if not job:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": ErrorCode.JOB_NOT_FOUND.value, "message": "Job not found"},
+        )
+
     manager = get_job_manager()
     context = manager.get_active_context(job_id)
 
@@ -493,7 +540,7 @@ async def stream_job_events(job_id: str, request: Request) -> StreamingResponse:
         # If no active in-memory context exists, check DB immediately
         if not context:
             with get_db_read() as conn:
-                job = get_job(conn, job_id)
+                job = get_job(conn, job_id, session_id=session_id)
             if not job:
                 return
             current_status = job.get("status")
@@ -539,9 +586,9 @@ async def stream_job_events(job_id: str, request: Request) -> StreamingResponse:
                         if event.stage in terminal_states:
                             break
                 except TimeoutError:
-                    # Check DB status periodically
+                    # Check DB status periodically with session verification
                     with get_db_read() as conn:
-                        job = get_job(conn, job_id)
+                        job = get_job(conn, job_id, session_id=session_id)
                     if job:
                         current_status = job.get("status")
                         db_event = {
@@ -582,11 +629,35 @@ async def stream_job_events(job_id: str, request: Request) -> StreamingResponse:
     )
 
 
+def _build_content_disposition(filename: str) -> str:
+    """Formats attachment Content-Disposition matching Starlette FileResponse."""
+    encoded = quote(filename)
+    if encoded != filename:
+        return f"attachment; filename*=utf-8''{encoded}"
+    return f'attachment; filename="{filename}"'
+
+
+def _iter_file_range(
+    file_path: Path, start: int, length: int, chunk_size: int = 65536
+) -> Iterator[bytes]:
+    """Streams a bounded byte slice from disk without buffering the full file."""
+    with open(file_path, "rb") as fh:
+        fh.seek(start)
+        remaining = length
+        while remaining > 0:
+            chunk = fh.read(min(chunk_size, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
+
+
 @router.get("/downloads/{job_id}/file")
-async def download_job_file(job_id: str) -> Response:
-    """Delivers the completed audio track or playlist ZIP archive to the browser."""
+async def download_job_file(job_id: str, request: Request) -> Response:
+    """Delivers the completed audio track or playlist ZIP archive to verified session owner."""
+    session_id, _ = get_or_create_session_id(request)
     with get_db_read() as conn:
-        job = get_job(conn, job_id)
+        job = get_job(conn, job_id, session_id=session_id)
 
     if not job:
         raise HTTPException(
@@ -643,26 +714,60 @@ async def download_job_file(job_id: str) -> Response:
             },
         )
 
-    # Determine media type & clean attachment filename
+    # Determine accurate media type & clean attachment filename (M19 MIME matrix)
+    ext = resolved_file.suffix.lower()
+    mime_map = {
+        ".zip": "application/zip",
+        ".mp3": "audio/mpeg",
+        ".m4a": "audio/mp4",
+        ".aac": "audio/aac",
+        ".opus": "audio/opus",
+        ".ogg": "audio/ogg",
+        ".flac": "audio/flac",
+        ".wav": "audio/wav",
+        ".mp4": "video/mp4",
+        ".mkv": "video/x-matroska",
+        ".webm": "video/webm",
+    }
+    media_type = mime_map.get(ext, "application/octet-stream")
     filename = resolved_file.name
-    media_type = "application/zip" if filename.endswith(".zip") else "audio/mpeg"
-    if filename.endswith(".m4a"):
-        media_type = "audio/mp4"
-    elif filename.endswith(".opus") or filename.endswith(".webm"):
-        media_type = "audio/opus"
-    elif filename.endswith(".flac"):
-        media_type = "audio/flac"
-    elif filename.endswith(".wav"):
-        media_type = "audio/wav"
-    elif filename.endswith(".mp4"):
-        media_type = "video/mp4"
-    elif filename.endswith(".mkv"):
-        media_type = "video/x-matroska"
+
+    range_header = request.headers.get("range")
+    if range_header is not None:
+        file_size = resolved_file.stat().st_size
+        try:
+            start, end = parse_http_range(range_header, file_size)
+        except ValueError as err:
+            raise HTTPException(
+                status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE,
+                detail={
+                    "code": "RANGE_NOT_SATISFIABLE",
+                    "message": str(err),
+                },
+                headers={
+                    "Content-Range": f"bytes */{file_size}",
+                    "Accept-Ranges": "bytes",
+                },
+            ) from err
+
+        content_length = end - start + 1
+        return StreamingResponse(
+            _iter_file_range(resolved_file, start, content_length),
+            status_code=status.HTTP_206_PARTIAL_CONTENT,
+            media_type=media_type,
+            headers={
+                "Accept-Ranges": "bytes",
+                "Content-Range": f"bytes {start}-{end}/{file_size}",
+                "Content-Length": str(content_length),
+                "Content-Disposition": _build_content_disposition(filename),
+            },
+        )
 
     return FileResponse(
         path=resolved_file,
         filename=filename,
         media_type=media_type,
+        headers={"Accept-Ranges": "bytes"},
     )
 
 
