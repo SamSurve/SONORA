@@ -134,6 +134,66 @@ def cleanup_job_completed_dir(job_id: str) -> bool:
     return True
 
 
+def _sum_directory_bytes(dir_path: Path) -> int:
+    """Safely sums sizes of regular non-symlink files confined within dir_path."""
+    if not dir_path.exists() or dir_path.is_symlink() or not dir_path.is_dir():
+        return 0
+
+    total = 0
+    try:
+        resolved_root = dir_path.resolve()
+        for root, _dirs, files in os.walk(dir_path, followlinks=False):
+            root_path = Path(root)
+            if root_path.is_symlink():
+                continue
+            for fname in files:
+                fpath = root_path / fname
+                try:
+                    if fpath.is_symlink():
+                        continue
+                    resolved_file = fpath.resolve()
+                    if not resolved_file.is_relative_to(resolved_root):
+                        continue
+                    if resolved_file.is_file():
+                        total += resolved_file.stat().st_size
+                except OSError:
+                    continue
+    except OSError:
+        return total
+    return total
+
+
+def get_job_storage_bytes(job_id: str, file_path_str: str | None = None) -> int:
+    """Computes actual disk bytes held by a job across temp and completed directories (M37)."""
+    total = 0
+
+    temp_dir = _resolve_confined_job_dir(settings.TEMP_DIR, job_id)
+    if temp_dir is not None:
+        total += _sum_directory_bytes(temp_dir)
+
+    completed_dir = _resolve_confined_job_dir(settings.COMPLETED_DIR, job_id)
+    if completed_dir is not None:
+        total += _sum_directory_bytes(completed_dir)
+
+    # Also account for legacy flat files stored directly under COMPLETED_DIR/{job_id}*
+    if file_path_str and isinstance(file_path_str, str):
+        try:
+            candidate = Path(file_path_str)
+            if not candidate.is_symlink():
+                completed_root = settings.COMPLETED_DIR.resolve()
+                resolved_file = candidate.resolve()
+                if (
+                    resolved_file.parent == completed_root
+                    and resolved_file.is_file()
+                    and job_id in resolved_file.name
+                ):
+                    total += resolved_file.stat().st_size
+        except OSError:
+            pass
+
+    return total
+
+
 def check_disk_space(target_path: Path | None = None, min_free_mb: int | None = None) -> bool:
     """Checks if the filesystem hosting media storage has sufficient free space.
 

@@ -95,6 +95,9 @@ class JobSubmitRequest(BaseModel):
     duration_seconds: int | None = Field(
         default=None, ge=0, description="Optional media duration in seconds"
     )
+    estimated_bytes: int | None = Field(
+        default=None, ge=0, description="Optional estimated output size in bytes"
+    )
     metadata_overrides: MetadataOverride | None = Field(
         default=None,
         description="Custom metadata and artwork overrides for media item",
@@ -374,6 +377,7 @@ async def create_download_job(
             artist=payload.artist,
             album=payload.album,
             duration_seconds=payload.duration_seconds,
+            estimated_bytes=payload.estimated_bytes,
         )
         return {
             "status": "success",
@@ -561,6 +565,15 @@ async def retry_job_execution(
         else None
     )
 
+    raw_retry_size = job.get("file_size")
+    retry_estimated_bytes = (
+        raw_retry_size
+        if isinstance(raw_retry_size, int)
+        and not isinstance(raw_retry_size, bool)
+        and raw_retry_size > 0
+        else None
+    )
+
     try:
         new_job_id = manager.submit_job(
             url=job["url"],
@@ -577,6 +590,7 @@ async def retry_job_execution(
             artist=job.get("artist"),
             album=job.get("album"),
             duration_seconds=job.get("duration_seconds"),
+            estimated_bytes=retry_estimated_bytes,
         )
         return {
             "status": "success",

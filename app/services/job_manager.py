@@ -47,6 +47,7 @@ from app.db.repository import (
     delete_terminal_jobs_by_ids,
     get_active_job_ids,
     get_job,
+    list_session_storage_jobs,
     list_terminal_jobs_for_session,
     update_job_status,
     update_track_status,
@@ -59,6 +60,7 @@ from app.engine.janitor import (
     cleanup_job_completed_dir,
     cleanup_job_temp_dir,
     get_job_completed_dir,
+    get_job_storage_bytes,
     get_job_temp_dir,
 )
 from app.engine.sanitizer import format_track_filename, safe_path_join, sanitize_filename
@@ -111,8 +113,24 @@ def _extract_track_durations(
     return durations
 
 
+def _format_storage_bytes(num_bytes: int) -> str:
+    """Formats a byte count into a concise human-readable unit string."""
+    value = max(0, int(num_bytes))
+    if value < 1024:
+        return f"{value} B"
+    if value < 1024 * 1024:
+        return f"{value / 1024:.1f} KB"
+    if value < 1024 * 1024 * 1024:
+        return f"{value / (1024 * 1024):.1f} MB"
+    return f"{value / (1024 * 1024 * 1024):.2f} GB"
+
+
 class StorageLimitExceededException(Exception):
-    """Raised when server disk free space is below the safety threshold."""
+    """Raised when server disk free space or per-session storage quota is exceeded."""
+
+    def __init__(self, message: str, *, is_session_quota: bool = False) -> None:
+        super().__init__(message)
+        self.is_session_quota = is_session_quota
 
 
 class PlaylistQuotaExceededException(Exception):
@@ -404,6 +422,8 @@ class JobManager:
         )
         self._active_jobs: dict[str, JobContext] = {}
         self._registry_lock = threading.Lock()
+        self._active_estimated_bytes: dict[str, int] = {}
+        self._quota_lock = threading.RLock()
         self.rate_limiter = RateLimiter(
             max_requests=settings.RATE_LIMIT_PER_MINUTE,
             window_seconds=60,
@@ -467,6 +487,8 @@ class JobManager:
         Marks orphaned active jobs as FAILED and cleans up scratchpads.
         """
         reconciled_count = 0
+        with self._quota_lock:
+            self._active_estimated_bytes.clear()
         try:
             orphaned_ids: set[str] = set()
             with get_db_read() as conn:
@@ -625,6 +647,96 @@ class JobManager:
         )
         return resolved_profile, canonical_code, norm_q
 
+    def get_session_storage_usage(
+        self,
+        session_id: str | None,
+        exclude_job_id: str | None = None,
+        include_active_disk: bool = True,
+    ) -> int:
+        """Computes active + unexpired completed bytes for session_id without double-counting."""
+        if not isinstance(session_id, str) or not session_id.strip():
+            return 0
+        norm_session = session_id.strip()
+
+        with get_db_read() as conn:
+            jobs = list_session_storage_jobs(conn, norm_session)
+
+        with self._quota_lock:
+            active_estimates = dict(self._active_estimated_bytes)
+
+        total_bytes = 0
+        for job in jobs:
+            jid = str(job["id"])
+            if exclude_job_id and jid == exclude_job_id:
+                continue
+            raw_db_size = job.get("file_size")
+            db_size = (
+                raw_db_size
+                if isinstance(raw_db_size, int)
+                and not isinstance(raw_db_size, bool)
+                and raw_db_size > 0
+                else 0
+            )
+            is_active = job.get("status") in ACTIVE_JOB_STATUSES
+            # At completion commit time (include_active_disk=False), uncommitted temp/staging
+            # bytes from other in-flight jobs must not mutually block the first job to commit;
+            # only finalized completed outputs and explicit submit-time reservations count.
+            disk_size = (
+                0
+                if (is_active and not include_active_disk)
+                else get_job_storage_bytes(jid, file_path_str=job.get("file_path"))
+            )
+            reserved = active_estimates.get(jid, 0) if is_active else 0
+            total_bytes += max(db_size, disk_size, reserved)
+        return total_bytes
+
+    def enforce_session_storage_quota(
+        self,
+        session_id: str | None,
+        estimated_bytes: int | None = None,
+        exclude_job_id: str | None = None,
+        include_active_disk: bool = True,
+    ) -> int:
+        """Enforces per-session MAX_SESSION_STORAGE_BYTES quota (M37).
+
+        Returns current used bytes (excluding exclude_job_id) when permitted.
+        Raises StorageLimitExceededException when quota is reached or exceeded.
+        """
+        need = 0
+        if estimated_bytes is not None:
+            if isinstance(estimated_bytes, bool):
+                raise ValueError("estimated_bytes cannot be a boolean.")
+            need = int(estimated_bytes)
+            if need < 0:
+                raise ValueError("estimated_bytes cannot be negative.")
+
+        if not isinstance(session_id, str) or not session_id.strip():
+            return 0
+
+        limit_bytes = max(0, int(settings.MAX_SESSION_STORAGE_BYTES))
+        with self._quota_lock:
+            used_bytes = self.get_session_storage_usage(
+                session_id,
+                exclude_job_id=exclude_job_id,
+                include_active_disk=include_active_disk,
+            )
+            projected_bytes = used_bytes + need
+            at_positive_cap = (
+                exclude_job_id is None and limit_bytes > 0 and used_bytes >= limit_bytes
+            )
+            if projected_bytes > limit_bytes or at_positive_cap:
+                need_part = (
+                    f"; {_format_storage_bytes(need)} needed" if need > 0 else ""
+                )
+                msg = (
+                    f"Session storage quota exceeded "
+                    f"({_format_storage_bytes(used_bytes)} used of "
+                    f"{_format_storage_bytes(limit_bytes)} limit{need_part}). "
+                    "Please delete old or expired items in your Download Library to free space."
+                )
+                raise StorageLimitExceededException(msg, is_session_quota=True)
+            return used_bytes
+
     def submit_job(
         self,
         url: str,
@@ -643,18 +755,28 @@ class JobManager:
         artist: str | None = None,
         album: str | None = None,
         duration_seconds: int | None = None,
+        estimated_bytes: int | None = None,
     ) -> str:
         """Submits a new download job for execution.
 
         1. Enforces client-level rate limits (if client_id is provided) and job quotas.
         2. Validates URL against deep SSRF rules.
-        3. Enforces storage disk thresholds.
+        3. Enforces global disk thresholds and per-session storage quotas.
         4. Initializes job and track state in SQLite with session ownership.
         5. Dispatches task to worker pool with resolved metadata overrides.
 
         Returns:
             job_id: Generated UUID string for tracking.
         """
+        # Validate estimated_bytes upfront
+        normalized_estimate: int | None = None
+        if estimated_bytes is not None:
+            if isinstance(estimated_bytes, bool):
+                raise ValueError("estimated_bytes cannot be a boolean.")
+            normalized_estimate = int(estimated_bytes)
+            if normalized_estimate < 0:
+                raise ValueError("estimated_bytes cannot be negative.")
+
         # Validate format/profile pairing before rate limit & external DNS checks (M20)
         resolved_profile_str, format_str, quality_str = self.resolve_format_and_profile(
             target_format=target_format,
@@ -686,15 +808,7 @@ class JobManager:
         # Step 1: Strict URL & SSRF Validation (Inherits Phase 1 security)
         validate_url(url, resolve_dns=True)
 
-        if not check_disk_space():
-            msg = (
-                f"Storage threshold breached. "
-                f"Minimum {settings.DISK_FREE_THRESHOLD_MB} MB required."
-            )
-            raise StorageLimitExceededException(msg)
-
         job_id = str(uuid.uuid4())
-
         expires_at = datetime.now(UTC) + timedelta(minutes=settings.JOB_TTL_MINUTES)
 
         # Determine initial job metadata
@@ -721,78 +835,103 @@ class JobManager:
             is_playlist=is_playlist,
         )
 
-        # Step 3: Persist Initial State in SQLite with session_id
-        with get_db_write() as conn:
-            create_job(
-                conn=conn,
+        # Step 2 & 3: Enforce global disk + per-session quota and persist initial SQLite row
+        with self._quota_lock:
+            if not check_disk_space():
+                msg = (
+                    f"Storage threshold breached. "
+                    f"Minimum {settings.DISK_FREE_THRESHOLD_MB} MB required."
+                )
+                raise StorageLimitExceededException(msg)
+
+            self.enforce_session_storage_quota(
+                session_id=session_id,
+                estimated_bytes=normalized_estimate,
+            )
+
+            with get_db_write() as conn:
+                create_job(
+                    conn=conn,
+                    job_id=job_id,
+                    url=url,
+                    target_format=format_str,
+                    quality=quality_str,
+                    profile=resolved_profile_str,
+                    is_playlist=is_playlist,
+                    title=initial_title,
+                    expires_at=expires_at,
+                    session_id=session_id,
+                    artist=initial_artist,
+                    album=initial_album,
+                    duration_seconds=initial_duration,
+                    media_type=initial_media_type,
+                )
+            if session_id and normalized_estimate and normalized_estimate > 0:
+                self._active_estimated_bytes[job_id] = normalized_estimate
+
+        try:
+            # Save any provided custom artwork into isolated scratchpad
+            temp_dir = get_job_temp_dir(job_id)
+            global_art_path: Path | None = None
+            if metadata_overrides and metadata_overrides.artwork:
+                try:
+                    global_art_path = save_artwork_to_isolated_temp(
+                        metadata_overrides.artwork, temp_dir, "custom_artwork_global"
+                    )
+                except Exception as e:
+                    logger.warning(
+                        "Failed to save global custom artwork for job '%s': %s", job_id, e
+                    )
+
+            track_art_paths: dict[int, Path] = {}
+            if track_overrides:
+                for t_idx, t_ov in track_overrides.items():
+                    if t_ov.artwork:
+                        try:
+                            t_path = save_artwork_to_isolated_temp(
+                                t_ov.artwork, temp_dir, f"custom_artwork_track_{t_idx}"
+                            )
+                            track_art_paths[t_idx] = t_path
+                        except Exception as e:
+                            logger.warning(
+                                "Failed to save custom artwork for track %d in job '%s': %s",
+                                t_idx,
+                                job_id,
+                                e,
+                            )
+
+            # Step 4: Register Context & Dispatch Worker
+            context = JobContext(job_id, request_id=request_id)
+            with self._registry_lock:
+                self._active_jobs[job_id] = context
+
+            future = self._executor.submit(
+                self._run_job_with_retries,
                 job_id=job_id,
                 url=url,
                 target_format=format_str,
                 quality=quality_str,
-                profile=resolved_profile_str,
                 is_playlist=is_playlist,
-                title=initial_title,
-                expires_at=expires_at,
+                selected_indices=selected_indices,
+                context=context,
+                profile=resolved_profile_str,
+                metadata_overrides=metadata_overrides,
+                track_overrides=track_overrides,
+                global_art_path=global_art_path,
+                track_art_paths=track_art_paths,
+                explicit_title=clean_explicit_title,
+                initial_artist=initial_artist,
+                initial_album=initial_album,
+                initial_duration=initial_duration,
                 session_id=session_id,
-                artist=initial_artist,
-                album=initial_album,
-                duration_seconds=initial_duration,
-                media_type=initial_media_type,
             )
-
-        # Save any provided custom artwork into isolated scratchpad
-        temp_dir = get_job_temp_dir(job_id)
-        global_art_path: Path | None = None
-        if metadata_overrides and metadata_overrides.artwork:
-            try:
-                global_art_path = save_artwork_to_isolated_temp(
-                    metadata_overrides.artwork, temp_dir, "custom_artwork_global"
-                )
-            except Exception as e:
-                logger.warning("Failed to save global custom artwork for job '%s': %s", job_id, e)
-
-        track_art_paths: dict[int, Path] = {}
-        if track_overrides:
-            for t_idx, t_ov in track_overrides.items():
-                if t_ov.artwork:
-                    try:
-                        t_path = save_artwork_to_isolated_temp(
-                            t_ov.artwork, temp_dir, f"custom_artwork_track_{t_idx}"
-                        )
-                        track_art_paths[t_idx] = t_path
-                    except Exception as e:
-                        logger.warning(
-                            "Failed to save custom artwork for track %d in job '%s': %s",
-                            t_idx,
-                            job_id,
-                            e,
-                        )
-
-        # Step 4: Register Context & Dispatch Worker
-        context = JobContext(job_id, request_id=request_id)
-        with self._registry_lock:
-            self._active_jobs[job_id] = context
-
-        future = self._executor.submit(
-            self._run_job_with_retries,
-            job_id=job_id,
-            url=url,
-            target_format=format_str,
-            quality=quality_str,
-            is_playlist=is_playlist,
-            selected_indices=selected_indices,
-            context=context,
-            profile=resolved_profile_str,
-            metadata_overrides=metadata_overrides,
-            track_overrides=track_overrides,
-            global_art_path=global_art_path,
-            track_art_paths=track_art_paths,
-            explicit_title=clean_explicit_title,
-            initial_artist=initial_artist,
-            initial_album=initial_album,
-            initial_duration=initial_duration,
-        )
-        context.future = future
+            context.future = future
+        except Exception:
+            with self._quota_lock:
+                self._active_estimated_bytes.pop(job_id, None)
+            with self._registry_lock:
+                self._active_jobs.pop(job_id, None)
+            raise
 
         logger.info(
             "Enqueued job '%s' (profile=%s, format=%s) for URL: %s",
@@ -819,6 +958,8 @@ class JobManager:
                 JobStatus.CONVERTING.value,
                 JobStatus.TAGGING.value,
             ):
+                with self._quota_lock:
+                    self._active_estimated_bytes.pop(job_id, None)
                 with get_db_write() as conn:
                     update_job_status(
                         conn,
@@ -905,6 +1046,7 @@ class JobManager:
         initial_artist: str | None = None,
         initial_album: str | None = None,
         initial_duration: int | None = None,
+        session_id: str | None = None,
     ) -> None:
         """Worker wrapper implementing bounded retries with exponential backoff."""
         max_retries = 3
@@ -943,6 +1085,7 @@ class JobManager:
                         initial_artist=initial_artist,
                         initial_album=initial_album,
                         initial_duration=initial_duration,
+                        session_id=session_id,
                     )
                     # Succeeded
                     return
@@ -970,7 +1113,7 @@ class JobManager:
                         )
                         return
 
-                    # Permanent storage/disk exhaustion: NEVER retry (REL-01)
+                    # Permanent storage/disk exhaustion: NEVER retry (REL-01 / M37)
                     if is_disk_full_error(exc):
                         logger.critical(
                             "Job '%s' failed due to storage/disk-full exhaustion (attempt %d/%d). "
@@ -980,7 +1123,12 @@ class JobManager:
                             max_retries,
                             exc,
                         )
-                        safe_error = "Download failed because there is not enough storage space."
+                        if isinstance(exc, StorageLimitExceededException) and exc.is_session_quota:
+                            safe_error = str(exc)
+                        else:
+                            safe_error = (
+                                "Download failed because there is not enough storage space."
+                            )
                         self._record_final_state(
                             job_id,
                             JobStatus.FAILED,
@@ -1041,6 +1189,7 @@ class JobManager:
         initial_artist: str | None = None,
         initial_album: str | None = None,
         initial_duration: int | None = None,
+        session_id: str | None = None,
     ) -> None:
         """Executes the full media lifecycle: download -> tag -> package -> complete."""
         temp_dir = get_job_temp_dir(job_id)
@@ -1391,22 +1540,37 @@ class JobManager:
         else:
             final_duration_seconds = initial_duration
 
-        with get_db_write() as conn:
-            update_job_status(
-                conn=conn,
-                job_id=job_id,
-                status=JobStatus.COMPLETED.value,
-                progress=100,
-                speed=0.0,
-                eta=0,
-                file_path=str(final_delivery_path),
-                file_size=total_size,
-                title=media_title,
-                artist=final_job_artist,
-                album=final_job_album,
-                duration_seconds=final_duration_seconds,
-                media_type=final_media_type,
-            )
+        with self._quota_lock:
+            if session_id:
+                try:
+                    self.enforce_session_storage_quota(
+                        session_id=session_id,
+                        estimated_bytes=total_size,
+                        exclude_job_id=job_id,
+                        include_active_disk=False,
+                    )
+                except StorageLimitExceededException:
+                    self._active_estimated_bytes.pop(job_id, None)
+                    cleanup_job_completed_dir(job_id)
+                    raise
+
+            with get_db_write() as conn:
+                update_job_status(
+                    conn=conn,
+                    job_id=job_id,
+                    status=JobStatus.COMPLETED.value,
+                    progress=100,
+                    speed=0.0,
+                    eta=0,
+                    file_path=str(final_delivery_path),
+                    file_size=total_size,
+                    title=media_title,
+                    artist=final_job_artist,
+                    album=final_job_album,
+                    duration_seconds=final_duration_seconds,
+                    media_type=final_media_type,
+                )
+            self._active_estimated_bytes.pop(job_id, None)
 
         context.emit(
             ProgressEvent(
@@ -1432,6 +1596,8 @@ class JobManager:
         self, job_id: str, status: JobStatus, error_msg: str | None = None
     ) -> None:
         """Updates terminal state in SQLite and cleans up temp and completed directories."""
+        with self._quota_lock:
+            self._active_estimated_bytes.pop(job_id, None)
         cleanup_job_temp_dir(job_id)
         if status in (JobStatus.CANCELLED, JobStatus.FAILED):
             cleanup_job_completed_dir(job_id)

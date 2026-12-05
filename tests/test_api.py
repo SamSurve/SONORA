@@ -1694,3 +1694,149 @@ class TestSonoraApiEndpoints:
         assert [r["id"] for r in vid_rows] == ["like-decoy"]
 
         conn.close()
+
+    def test_m37_api_session_storage_quota_isolation_retry_and_m35_cleanup(
+        self, monkeypatch, mock_public_dns
+    ) -> None:
+        """Verifies M37 HTTP 507 STORAGE_LIMIT_EXCEEDED, isolation, M35 delete, and retry."""
+        monkeypatch.setattr(settings, "MAX_SESSION_STORAGE_BYTES", 1000)
+        monkeypatch.setattr(job_manager._executor, "submit", MagicMock())
+
+        client_a = TestClient(app)
+        client_b = TestClient(app)
+        assert client_a.get("/").status_code == 200
+        assert client_b.get("/").status_code == 200
+        session_a = client_a.cookies.get(settings.SESSION_COOKIE_NAME)
+        assert session_a
+
+        # Negative estimated_bytes fails FastAPI schema validation cleanly (422)
+        neg_res = client_a.post(
+            "/api/v1/jobs",
+            json={"url": "https://www.youtube.com/watch?v=neg1", "estimated_bytes": -5},
+        )
+        assert neg_res.status_code == 422
+
+        # Estimated bytes exceeding MAX_SESSION_STORAGE_BYTES returns HTTP 507
+        over_est = client_a.post(
+            "/api/v1/jobs",
+            json={"url": "https://www.youtube.com/watch?v=over1", "estimated_bytes": 1001},
+        )
+        assert over_est.status_code == 507
+        assert over_est.json()["detail"]["code"] == "STORAGE_LIMIT_EXCEEDED"
+        assert "Download Library" in over_est.json()["detail"]["message"]
+
+        # Seed completed job for Session A consuming 1000 / 1000 bytes (with real file on disk)
+        done_id = "m37-api-done-a"
+        done_dir = settings.COMPLETED_DIR / done_id
+        done_dir.mkdir(parents=True, exist_ok=True)
+        done_file = done_dir / "track.mp3"
+        done_file.write_bytes(b"a" * 1000)
+        with get_db_write() as conn:
+            create_job(
+                conn,
+                done_id,
+                "https://www.youtube.com/watch?v=done_a",
+                "mp3_320",
+                "320",
+                session_id=session_a,
+            )
+            update_job_status(
+                conn,
+                done_id,
+                status="completed",
+                progress=100,
+                file_path=str(done_file),
+                file_size=1000,
+            )
+
+        # Session A new submission and retry are both blocked with HTTP 507
+        blocked_sub = client_a.post(
+            "/api/v1/jobs",
+            json={"url": "https://www.youtube.com/watch?v=blocked_a"},
+        )
+        assert blocked_sub.status_code == 507
+        assert blocked_sub.json()["detail"]["code"] == "STORAGE_LIMIT_EXCEEDED"
+        assert "Download Library" in blocked_sub.json()["detail"]["message"]
+
+        blocked_retry = client_a.post(f"/api/v1/jobs/{done_id}/retry")
+        assert blocked_retry.status_code == 507
+        assert blocked_retry.json()["detail"]["code"] == "STORAGE_LIMIT_EXCEEDED"
+
+        # Session B remains unaffected
+        ok_b = client_b.post(
+            "/api/v1/jobs",
+            json={"url": "https://www.youtube.com/watch?v=ok_b", "estimated_bytes": 900},
+        )
+        assert ok_b.status_code == 201
+
+        # Deleting Session A's job via M35 frees quota immediately
+        del_res = client_a.delete(f"/api/v1/jobs/{done_id}")
+        assert del_res.status_code == 200
+        assert not done_dir.exists()
+
+        ok_a_after_del = client_a.post(
+            "/api/v1/jobs",
+            json={"url": "https://www.youtube.com/watch?v=after_del_a", "estimated_bytes": 500},
+        )
+        assert ok_a_after_del.status_code == 201
+
+        # Bulk M35 terminal cleanup also frees quota immediately
+        fail_id = "m37-api-comp2-a"
+        with get_db_write() as conn:
+            create_job(
+                conn,
+                fail_id,
+                "https://www.youtube.com/watch?v=comp2",
+                "mp3_320",
+                "320",
+                session_id=session_a,
+            )
+            update_job_status(conn, fail_id, status="completed", progress=100, file_size=500)
+
+        blocked_again = client_a.post(
+            "/api/v1/jobs",
+            json={"url": "https://www.youtube.com/watch?v=blocked2"},
+        )
+        assert blocked_again.status_code == 507
+
+        bulk_del = client_a.delete("/api/v1/jobs?status=completed")
+        assert bulk_del.status_code == 200
+        assert bulk_del.json()["data"]["deleted_count"] == 1
+
+        ok_a_after_bulk = client_a.post(
+            "/api/v1/jobs",
+            json={"url": "https://www.youtube.com/watch?v=after_bulk_a", "estimated_bytes": 100},
+        )
+        assert ok_a_after_bulk.status_code == 201
+
+        # Retrying a completed job succeeds once freed quota accommodates its prior file_size
+        retry_src_id = "m37-api-retry-src"
+        with get_db_write() as conn:
+            create_job(
+                conn,
+                retry_src_id,
+                "https://www.youtube.com/watch?v=retry_src",
+                "mp3_320",
+                "320",
+                session_id=session_a,
+            )
+            update_job_status(conn, retry_src_id, status="completed", progress=100, file_size=200)
+        # Current used = 500 (queued) + 100 (queued) + 200 (retry_src) = 800; 800 + 200 <= 1000
+        retry_ok = client_a.post(f"/api/v1/jobs/{retry_src_id}/retry")
+        assert retry_ok.status_code == 200
+
+    def test_m37_api_global_disk_space_guard_returns_507(
+        self, monkeypatch, mock_public_dns
+    ) -> None:
+        """Verifies global check_disk_space() failure still returns HTTP 507."""
+        monkeypatch.setattr(settings, "MAX_SESSION_STORAGE_BYTES", 10_000_000)
+        monkeypatch.setattr("app.services.job_manager.check_disk_space", lambda: False)
+        local_client = TestClient(app)
+        assert local_client.get("/").status_code == 200
+
+        res = local_client.post(
+            "/api/v1/jobs",
+            json={"url": "https://www.youtube.com/watch?v=global_disk_507"},
+        )
+        assert res.status_code == 507
+        assert res.json()["detail"]["code"] == "STORAGE_LIMIT_EXCEEDED"

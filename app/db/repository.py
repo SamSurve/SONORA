@@ -507,6 +507,81 @@ def count_active_jobs_for_session(conn: sqlite3.Connection, session_id: str) -> 
     return int(row[0]) if row else 0
 
 
+def _is_timestamp_expired(expires_at_raw: Any, now_dt: datetime) -> bool:
+    """Returns True when an expires_at timestamp is present and <= now_dt."""
+    if expires_at_raw is None:
+        return False
+    if isinstance(expires_at_raw, datetime):
+        parsed = expires_at_raw if expires_at_raw.tzinfo else expires_at_raw.replace(tzinfo=UTC)
+        return parsed <= now_dt
+    if not isinstance(expires_at_raw, str):
+        return False
+    cleaned = expires_at_raw.strip()
+    if not cleaned:
+        return False
+    if cleaned.endswith("Z"):
+        cleaned = f"{cleaned[:-1]}+00:00"
+    try:
+        parsed = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return False
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed <= now_dt
+
+
+def list_session_storage_jobs(
+    conn: sqlite3.Connection,
+    session_id: str | None,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Lists active and unexpired completed jobs for per-session storage accounting (M37)."""
+    if not isinstance(session_id, str) or not session_id.strip():
+        return []
+
+    now_dt = now if now is not None else datetime.now(UTC)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=UTC)
+
+    cursor = conn.execute(
+        """
+        SELECT id, status, file_path, file_size, expires_at
+        FROM jobs
+        WHERE session_id = ?
+          AND status IN (
+              'queued', 'fetching_metadata', 'downloading', 'converting', 'tagging', 'completed'
+          )
+        ORDER BY created_at DESC
+        """,
+        (session_id.strip(),),
+    )
+
+    results: list[dict[str, Any]] = []
+    for row in cursor.fetchall():
+        record = dict(row)
+        if record.get("status") == "completed" and _is_timestamp_expired(
+            record.get("expires_at"), now_dt
+        ):
+            continue
+        results.append(record)
+    return results
+
+
+def get_session_db_storage_bytes(
+    conn: sqlite3.Connection,
+    session_id: str | None,
+    now: datetime | None = None,
+) -> int:
+    """Sums DB-recorded file_size bytes for active and unexpired completed session jobs (M37)."""
+    jobs = list_session_storage_jobs(conn, session_id=session_id, now=now)
+    total = 0
+    for job in jobs:
+        raw_size = job.get("file_size")
+        if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size > 0:
+            total += raw_size
+    return total
+
+
 def delete_job_record(
     conn: sqlite3.Connection,
     job_id: str,
