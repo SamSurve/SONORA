@@ -149,7 +149,7 @@
             
             <!-- STATE 1: IDLE -->
             <div id="state-idle" class="ui-state active">
-              <form id="download-form" onsubmit="return false;">
+              <form id="download-form">
                 <div class="input-group">
                   <label for="url-input" class="sr-only">Media URL to download</label>
                   <span class="input-icon" aria-hidden="true">
@@ -296,7 +296,7 @@
                 <!-- Artwork Section -->
                 <div class="meta-artwork-section">
                   <div class="media-artwork-wrapper" id="artwork-dropzone" title="Drag & drop or click to upload custom cover art">
-                    <img id="ready-artwork" src="" alt="Album Artwork" class="media-artwork" onerror="this.src='/static/img/fallback-artwork.png'">
+                    <img id="ready-artwork" src="/static/img/fallback-artwork.png" alt="Album Artwork" class="media-artwork">
                     <div class="artwork-drop-overlay" id="artwork-drop-overlay">
                       <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg>
                       <span>Drop image here</span>
