@@ -7,6 +7,7 @@ and broadcasts progress events.
 
 import errno
 import logging
+import math
 import re
 import shutil
 import sqlite3
@@ -18,7 +19,7 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from app.core.config import settings
 from app.core.constants import (
@@ -161,6 +162,16 @@ def is_disk_full_error(exc: BaseException | None) -> bool:
     return False
 
 
+class RateLimitStatus(NamedTuple):
+    """Structured admission and header metadata from a rate-limit check."""
+
+    allowed: bool
+    limit: int
+    remaining: int
+    reset_epoch: int
+    retry_after: int
+
+
 class RateLimiter:
     """Thread-safe rolling window rate limiter per client identity with bounded storage."""
 
@@ -169,13 +180,42 @@ class RateLimiter:
         max_requests: int = 10,
         window_seconds: int = 60,
         max_tracked_clients: int = 10000,
+        max_requests_resolver: Callable[[], int] | None = None,
     ) -> None:
-        self.max_requests = max_requests
+        self._max_requests = max_requests
+        self._max_requests_resolver = max_requests_resolver
         self.window_seconds = window_seconds
         self.max_tracked_clients = max_tracked_clients
         self._history: dict[str, list[float]] = {}
         self._last_prune_time = time.time()
+        self._linked_resets: list[Callable[[], None]] = []
         self._lock = threading.Lock()
+
+    @property
+    def max_requests(self) -> int:
+        if self._max_requests_resolver is not None:
+            return int(self._max_requests_resolver())
+        return self._max_requests
+
+    @max_requests.setter
+    def max_requests(self, value: int) -> None:
+        self._max_requests = int(value)
+        self._max_requests_resolver = None
+
+    @staticmethod
+    def _normalize_client_id(client_id: str | None) -> str:
+        """Normalizes empty/None client identifiers to a shared fail-closed key."""
+        if isinstance(client_id, str):
+            cleaned = client_id.strip()
+            if cleaned:
+                return cleaned
+        return "__anonymous__"
+
+    def link_reset(self, callback: Callable[[], None]) -> None:
+        """Registers a dependent reset hook invoked when this limiter resets."""
+        with self._lock:
+            if callback not in self._linked_resets:
+                self._linked_resets.append(callback)
 
     def _prune_expired_locked(self, cutoff: float) -> None:
         """Evicts expired client history records and bounds total client count."""
@@ -206,14 +246,18 @@ class RateLimiter:
                 self._last_prune_time = now
 
     def reset(self) -> None:
-        """Clears all tracked client request histories (used for test isolation)."""
+        """Clears all tracked client request histories and linked limiters."""
         with self._lock:
             self._history.clear()
             self._last_prune_time = time.time()
+            linked = list(self._linked_resets)
+        for callback in linked:
+            callback()
 
-    def is_allowed(self, client_id: str | None) -> bool:
-        if not client_id:
-            return True
+    def consume(self, client_id: str | None) -> RateLimitStatus:
+        """Consumes one rolling-window slot and returns structured header telemetry."""
+        client_key = self._normalize_client_id(client_id)
+        limit = max(0, int(self.max_requests))
         now = time.time()
         cutoff = now - self.window_seconds
         with self._lock:
@@ -225,16 +269,38 @@ class RateLimiter:
                 self._prune_expired_locked(cutoff)
                 self._last_prune_time = now
 
-            timestamps = self._history.get(client_id, [])
+            timestamps = self._history.get(client_key, [])
             valid_timestamps = [t for t in timestamps if t > cutoff]
-            if len(valid_timestamps) >= self.max_requests:
-                self._history[client_id] = valid_timestamps
-                return False
+            if len(valid_timestamps) >= limit:
+                self._history[client_key] = valid_timestamps
+                oldest = valid_timestamps[0] if valid_timestamps else now
+                reset_at = oldest + self.window_seconds
+                retry_after = max(1, math.ceil(reset_at - now))
+                return RateLimitStatus(
+                    allowed=False,
+                    limit=limit,
+                    remaining=0,
+                    reset_epoch=math.ceil(reset_at),
+                    retry_after=retry_after,
+                )
+
             valid_timestamps.append(now)
-            self._history[client_id] = valid_timestamps
+            self._history[client_key] = valid_timestamps
             if len(self._history) > self.max_tracked_clients:
                 self._prune_expired_locked(cutoff)
-            return True
+            reset_at = valid_timestamps[0] + self.window_seconds
+            remaining = max(0, limit - len(valid_timestamps))
+            return RateLimitStatus(
+                allowed=True,
+                limit=limit,
+                remaining=remaining,
+                reset_epoch=math.ceil(reset_at),
+                retry_after=0,
+            )
+
+    def is_allowed(self, client_id: str | None) -> bool:
+        """Checks and records a rate-limited request without failing open on empty IDs."""
+        return self.consume(client_id).allowed
 
 
 class JobContext:
@@ -290,11 +356,59 @@ class JobManager:
         self.rate_limiter = RateLimiter(
             max_requests=settings.RATE_LIMIT_PER_MINUTE,
             window_seconds=60,
+            max_requests_resolver=lambda: settings.RATE_LIMIT_PER_MINUTE,
         )
+        self.metadata_rate_limiter = RateLimiter(
+            max_requests=settings.METADATA_RATE_LIMIT_PER_MINUTE,
+            window_seconds=60,
+            max_requests_resolver=lambda: settings.METADATA_RATE_LIMIT_PER_MINUTE,
+        )
+        self.download_rate_limiter = RateLimiter(
+            max_requests=settings.DOWNLOAD_RATE_LIMIT_PER_MINUTE,
+            window_seconds=60,
+            max_requests_resolver=lambda: settings.DOWNLOAD_RATE_LIMIT_PER_MINUTE,
+        )
+        self.sse_rate_limiter = RateLimiter(
+            max_requests=settings.DOWNLOAD_RATE_LIMIT_PER_MINUTE,
+            window_seconds=60,
+            max_requests_resolver=lambda: settings.DOWNLOAD_RATE_LIMIT_PER_MINUTE,
+        )
+        self._sse_connections_by_session: dict[str, int] = {}
+        self._sse_lock = threading.Lock()
+        self.rate_limiter.link_reset(self.metadata_rate_limiter.reset)
+        self.rate_limiter.link_reset(self.download_rate_limiter.reset)
+        self.rate_limiter.link_reset(self.sse_rate_limiter.reset)
+        self.rate_limiter.link_reset(self.reset_sse_slots)
         logger.info("JobManager initialized with %d worker threads.", self.max_workers)
 
         # Reconcile orphaned active jobs from previous process execution
         self.reconcile_startup_jobs()
+
+    def reset_sse_slots(self) -> None:
+        """Clears active per-session SSE stream counters."""
+        with self._sse_lock:
+            self._sse_connections_by_session.clear()
+
+    def acquire_sse_slot(self, session_id: str | None) -> bool:
+        """Claims one concurrent SSE connection slot for a session up to MAX_SSE_PER_SESSION."""
+        session_key = RateLimiter._normalize_client_id(session_id)
+        max_slots = max(0, int(settings.MAX_SSE_PER_SESSION))
+        with self._sse_lock:
+            current = self._sse_connections_by_session.get(session_key, 0)
+            if current >= max_slots:
+                return False
+            self._sse_connections_by_session[session_key] = current + 1
+            return True
+
+    def release_sse_slot(self, session_id: str | None) -> None:
+        """Releases one concurrent SSE connection slot for a session safely."""
+        session_key = RateLimiter._normalize_client_id(session_id)
+        with self._sse_lock:
+            current = self._sse_connections_by_session.get(session_key, 0)
+            if current <= 1:
+                self._sse_connections_by_session.pop(session_key, None)
+            else:
+                self._sse_connections_by_session[session_key] = current - 1
 
     def reconcile_startup_jobs(self) -> int:
         """Reconciles non-terminal active jobs on server boot.
@@ -474,6 +588,7 @@ class JobManager:
         track_overrides: dict[int, MetadataOverride] | None = None,
         session_id: str | None = None,
         request_id: str | None = None,
+        check_rate_limit: bool = True,
     ) -> str:
         """Submits a new download job for execution.
 
@@ -501,12 +616,18 @@ class JobManager:
             )
             raise PlaylistQuotaExceededException(msg)
 
-        if client_id and not self.rate_limiter.is_allowed(client_id):
-            msg = (
-                f"Rate limit exceeded for client '{client_id}'. "
-                f"Maximum {settings.RATE_LIMIT_PER_MINUTE} requests/min."
+        if check_rate_limit:
+            raw_client = (
+                client_id.strip() if isinstance(client_id, str) and client_id.strip() else None
             )
-            raise RateLimitExceededException(msg)
+            effective_client = raw_client or RateLimiter._normalize_client_id(session_id)
+            rate_status = self.rate_limiter.consume(effective_client)
+            if not rate_status.allowed:
+                msg = (
+                    f"Rate limit exceeded for client '{effective_client}'. "
+                    f"Maximum {rate_status.limit} requests/min."
+                )
+                raise RateLimitExceededException(msg)
 
         # Step 1: Strict URL & SSRF Validation (Inherits Phase 1 security)
         validate_url(url, resolve_dns=True)

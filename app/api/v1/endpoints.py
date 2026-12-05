@@ -39,7 +39,9 @@ from app.services.job_manager import (
     InvalidFormatException,
     JobManager,
     PlaylistQuotaExceededException,
+    RateLimiter,
     RateLimitExceededException,
+    RateLimitStatus,
     StorageLimitExceededException,
     job_manager,
 )
@@ -172,10 +174,71 @@ def _format_job_response(job: dict[str, Any]) -> dict[str, Any]:
     return res
 
 
+def _rate_limit_headers(status_info: RateLimitStatus) -> dict[str, str]:
+    """Formats standard X-RateLimit-* headers from a rate-limit admission check."""
+    headers = {
+        "X-RateLimit-Limit": str(status_info.limit),
+        "X-RateLimit-Remaining": str(status_info.remaining),
+        "X-RateLimit-Reset": str(status_info.reset_epoch),
+    }
+    if not status_info.allowed and status_info.retry_after > 0:
+        headers["Retry-After"] = str(status_info.retry_after)
+    return headers
+
+
+def _enforce_rate_limit(
+    limiter: RateLimiter,
+    request: Request,
+    response: Response | None = None,
+    detail_message: str = "Rate limit exceeded. Please wait before retrying.",
+) -> dict[str, str]:
+    """Consumes one token for the request client IP and applies/returns rate-limit headers."""
+    client_ip = extract_client_ip(request)
+    rate_info = limiter.consume(client_ip)
+    headers = _rate_limit_headers(rate_info)
+    if response is not None:
+        for header_name, header_val in headers.items():
+            response.headers[header_name] = header_val
+    if not rate_info.allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "code": ErrorCode.RATE_LIMIT_EXCEEDED.value,
+                "message": detail_message,
+            },
+            headers=headers,
+        )
+    return headers
+
+
+def _enqueue_sse_event(
+    target_queue: asyncio.Queue[ProgressEvent | None],
+    event: ProgressEvent | None,
+) -> None:
+    """Enqueues an SSE event into a bounded queue, evicting oldest buffered item when full."""
+    if target_queue.full():
+        try:
+            target_queue.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
+    try:
+        target_queue.put_nowait(event)
+    except asyncio.QueueFull:
+        pass
+
 
 @router.post("/metadata")
-async def inspect_metadata(payload: MetadataRequest) -> dict[str, Any]:
+async def inspect_metadata(
+    payload: MetadataRequest, request: Request, response: Response
+) -> dict[str, Any]:
     """Inspects a media URL and returns normalized tracklist metadata."""
+    manager = get_job_manager()
+    rate_headers = _enforce_rate_limit(
+        manager.metadata_rate_limiter,
+        request,
+        response,
+        detail_message="Metadata inspection rate limit exceeded. Please wait before retrying.",
+    )
     try:
         # Run blocking metadata extraction in threadpool to keep event loop responsive
         loop = asyncio.get_running_loop()
@@ -193,6 +256,7 @@ async def inspect_metadata(payload: MetadataRequest) -> dict[str, Any]:
                 else ErrorCode.INVALID_URL.value,
                 "message": str(e),
             },
+            headers=rate_headers,
         ) from e
     except Exception as e:
         logger.error("Metadata extraction error: %s", e)
@@ -202,12 +266,23 @@ async def inspect_metadata(payload: MetadataRequest) -> dict[str, Any]:
                 "code": ErrorCode.EXTRACTION_FAILED.value,
                 "message": _sanitize_error_message(str(e)),
             },
+            headers=rate_headers,
         ) from e
 
 
 @router.post("/jobs", status_code=status.HTTP_201_CREATED)
-async def create_download_job(payload: JobSubmitRequest, request: Request) -> dict[str, Any]:
+async def create_download_job(
+    payload: JobSubmitRequest, request: Request, response: Response
+) -> dict[str, Any]:
     """Submits a new single-track or playlist download job."""
+    manager = get_job_manager()
+    rate_headers = _enforce_rate_limit(
+        manager.rate_limiter,
+        request,
+        response,
+        detail_message="Submission rate limit exceeded. Please wait a minute before retrying.",
+    )
+
     # HIGH-03: Reject empty playlist selections
     if (
         payload.is_playlist
@@ -220,12 +295,12 @@ async def create_download_job(payload: JobSubmitRequest, request: Request) -> di
                 "code": ErrorCode.INVALID_URL.value,
                 "message": "At least one track must be selected for playlist downloads.",
             },
+            headers=rate_headers,
         )
 
     client_ip = extract_client_ip(request)
     session_id, _ = get_or_create_session_id(request)
     request_id = getattr(request.state, "request_id", None)
-    manager = get_job_manager()
 
     fields_set = payload.model_fields_set
     explicit_format = payload.format if "format" in fields_set else None
@@ -246,6 +321,7 @@ async def create_download_job(payload: JobSubmitRequest, request: Request) -> di
             track_overrides=payload.track_overrides,
             session_id=session_id,
             request_id=request_id,
+            check_rate_limit=False,
         )
         return {
             "status": "success",
@@ -261,6 +337,7 @@ async def create_download_job(payload: JobSubmitRequest, request: Request) -> di
                 "code": ErrorCode.RATE_LIMIT_EXCEEDED.value,
                 "message": "Submission rate limit exceeded. Please wait a minute before retrying.",
             },
+            headers=rate_headers,
         ) from e
     except PlaylistQuotaExceededException as e:
         raise HTTPException(
@@ -269,6 +346,7 @@ async def create_download_job(payload: JobSubmitRequest, request: Request) -> di
                 "code": ErrorCode.STORAGE_LIMIT_EXCEEDED.value,
                 "message": str(e),
             },
+            headers=rate_headers,
         ) from e
     except StorageLimitExceededException as e:
         raise HTTPException(
@@ -277,6 +355,7 @@ async def create_download_job(payload: JobSubmitRequest, request: Request) -> di
                 "code": ErrorCode.STORAGE_LIMIT_EXCEEDED.value,
                 "message": str(e),
             },
+            headers=rate_headers,
         ) from e
     except (InvalidURLException, SSRFSecurityException) as e:
         raise HTTPException(
@@ -287,6 +366,7 @@ async def create_download_job(payload: JobSubmitRequest, request: Request) -> di
                 else ErrorCode.INVALID_URL.value,
                 "message": str(e),
             },
+            headers=rate_headers,
         ) from e
     except InvalidFormatException as e:
         raise HTTPException(
@@ -295,6 +375,7 @@ async def create_download_job(payload: JobSubmitRequest, request: Request) -> di
                 "code": ErrorCode.INVALID_FORMAT.value,
                 "message": str(e),
             },
+            headers=rate_headers,
         ) from e
     except Exception as e:
         logger.error("Failed to submit download job: %s", e)
@@ -304,6 +385,7 @@ async def create_download_job(payload: JobSubmitRequest, request: Request) -> di
                 "code": ErrorCode.INTERNAL_ERROR.value,
                 "message": _sanitize_error_message(str(e)),
             },
+            headers=rate_headers,
         ) from e
 
 
@@ -376,8 +458,17 @@ async def get_job_status(job_id: str, request: Request) -> dict[str, Any]:
 
 
 @router.post("/jobs/{job_id}/retry")
-async def retry_job_execution(job_id: str, request: Request) -> dict[str, Any]:
+async def retry_job_execution(
+    job_id: str, request: Request, response: Response
+) -> dict[str, Any]:
     """Requeues a failed, cancelled, or completed job belonging to the calling session."""
+    manager = get_job_manager()
+    rate_headers = _enforce_rate_limit(
+        manager.rate_limiter,
+        request,
+        response,
+        detail_message="Submission rate limit exceeded. Please wait a minute before retrying.",
+    )
     session_id, _ = get_or_create_session_id(request)
     with get_db_read() as conn:
         job = get_job(conn, job_id, session_id=session_id)
@@ -385,6 +476,7 @@ async def retry_job_execution(job_id: str, request: Request) -> dict[str, Any]:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"code": ErrorCode.JOB_NOT_FOUND.value, "message": "Job not found"},
+                headers=rate_headers,
             )
         tracks = get_tracks_for_job(conn, job_id)
 
@@ -402,11 +494,11 @@ async def retry_job_execution(job_id: str, request: Request) -> dict[str, Any]:
                 "code": ErrorCode.INTERNAL_ERROR.value,
                 "message": "Cannot retry a job that is currently active or in progress",
             },
+            headers=rate_headers,
         )
 
     client_ip = extract_client_ip(request)
     request_id = getattr(request.state, "request_id", None)
-    manager = get_job_manager()
 
     selected_indices = (
         [t["track_index"] for t in tracks]
@@ -426,6 +518,7 @@ async def retry_job_execution(job_id: str, request: Request) -> dict[str, Any]:
             client_id=client_ip,
             session_id=session_id,
             request_id=request_id,
+            check_rate_limit=False,
         )
         return {
             "status": "success",
@@ -440,16 +533,19 @@ async def retry_job_execution(job_id: str, request: Request) -> dict[str, Any]:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail={"code": ErrorCode.RATE_LIMIT_EXCEEDED.value, "message": str(e)},
+            headers=rate_headers,
         ) from e
     except PlaylistQuotaExceededException as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={"code": ErrorCode.STORAGE_LIMIT_EXCEEDED.value, "message": str(e)},
+            headers=rate_headers,
         ) from e
     except StorageLimitExceededException as e:
         raise HTTPException(
             status_code=status.HTTP_507_INSUFFICIENT_STORAGE,
             detail={"code": ErrorCode.STORAGE_LIMIT_EXCEEDED.value, "message": str(e)},
+            headers=rate_headers,
         ) from e
     except (InvalidURLException, SSRFSecurityException) as e:
         raise HTTPException(
@@ -460,6 +556,7 @@ async def retry_job_execution(job_id: str, request: Request) -> dict[str, Any]:
                 else ErrorCode.INVALID_URL.value,
                 "message": str(e),
             },
+            headers=rate_headers,
         ) from e
     except InvalidFormatException as e:
         raise HTTPException(
@@ -468,6 +565,7 @@ async def retry_job_execution(job_id: str, request: Request) -> dict[str, Any]:
                 "code": ErrorCode.INVALID_FORMAT.value,
                 "message": str(e),
             },
+            headers=rate_headers,
         ) from e
     except Exception as e:
         logger.error("Failed to retry download job '%s': %s", job_id, e)
@@ -477,6 +575,7 @@ async def retry_job_execution(job_id: str, request: Request) -> dict[str, Any]:
                 "code": ErrorCode.INTERNAL_ERROR.value,
                 "message": _sanitize_error_message(str(e)),
             },
+            headers=rate_headers,
         ) from e
 
 
@@ -508,6 +607,12 @@ async def cancel_job_execution(job_id: str, request: Request) -> dict[str, Any]:
 async def stream_job_events(job_id: str, request: Request) -> StreamingResponse:
     """Server-Sent Events (SSE) streaming progress and status events for session owner."""
     session_id, _ = get_or_create_session_id(request)
+    manager = get_job_manager()
+    rate_headers = _enforce_rate_limit(
+        manager.sse_rate_limiter,
+        request,
+        detail_message="SSE connection rate limit exceeded. Please wait before retrying.",
+    )
     # Strict pre-flight authorization before opening the SSE stream
     with get_db_read() as conn:
         job = get_job(conn, job_id, session_id=session_id)
@@ -515,17 +620,38 @@ async def stream_job_events(job_id: str, request: Request) -> StreamingResponse:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": ErrorCode.JOB_NOT_FOUND.value, "message": "Job not found"},
+            headers=rate_headers,
         )
 
-    manager = get_job_manager()
+    if not manager.acquire_sse_slot(session_id):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "code": ErrorCode.RATE_LIMIT_EXCEEDED.value,
+                "message": "Maximum concurrent SSE connections exceeded for this session.",
+            },
+            headers={**rate_headers, "Retry-After": "5"},
+        )
+
     context = manager.get_active_context(job_id)
+    slot_released = False
+
+    def _release_sse_slot_once() -> None:
+        nonlocal slot_released
+        if not slot_released:
+            slot_released = True
+            manager.release_sse_slot(session_id)
 
     async def event_generator() -> AsyncGenerator[str, None]:
-        queue: asyncio.Queue[ProgressEvent | None] = asyncio.Queue()
+        queue_maxsize = max(1, int(settings.SSE_QUEUE_MAXSIZE))
+        queue: asyncio.Queue[ProgressEvent | None] = asyncio.Queue(maxsize=queue_maxsize)
         loop = asyncio.get_running_loop()
 
         def on_event(event: ProgressEvent) -> None:
-            loop.call_soon_threadsafe(queue.put_nowait, event)
+            try:
+                loop.call_soon_threadsafe(_enqueue_sse_event, queue, event)
+            except RuntimeError:
+                pass
 
         if context:
             context.add_listener(on_event)
@@ -537,33 +663,35 @@ async def stream_job_events(job_id: str, request: Request) -> StreamingResponse:
             JobStatus.EXPIRED.value,
         }
 
-        # If no active in-memory context exists, check DB immediately
-        if not context:
-            with get_db_read() as conn:
-                job = get_job(conn, job_id, session_id=session_id)
-            if not job:
-                return
-            current_status = job.get("status")
-            db_event = {
-                "job_id": job_id,
-                "status": current_status,
-                "stage": current_status,
-                "progress": job.get("progress", 0),
-                "speed": job.get("speed", 0.0),
-                "eta": job.get("eta", 0),
-                "title": job.get("title"),
-                "current_title": job.get("title"),
-                "current_track": job.get("title"),
-                "total_tracks": None,
-                "completed_tracks": None,
-                "track_index": None,
-                "error_message": _sanitize_error_message(job.get("error_message", "")),
-            }
-            yield f"data: {json.dumps(db_event)}\n\n"
-            if current_status in terminal_states:
-                return
-
         try:
+            # If no active in-memory context exists, check DB immediately
+            if not context:
+                with get_db_read() as conn:
+                    current_job = get_job(conn, job_id, session_id=session_id)
+                if not current_job:
+                    return
+                current_status = current_job.get("status")
+                db_event = {
+                    "job_id": job_id,
+                    "status": current_status,
+                    "stage": current_status,
+                    "progress": current_job.get("progress", 0),
+                    "speed": current_job.get("speed", 0.0),
+                    "eta": current_job.get("eta", 0),
+                    "title": current_job.get("title"),
+                    "current_title": current_job.get("title"),
+                    "current_track": current_job.get("title"),
+                    "total_tracks": None,
+                    "completed_tracks": None,
+                    "track_index": None,
+                    "error_message": _sanitize_error_message(
+                        current_job.get("error_message", "")
+                    ),
+                }
+                yield f"data: {json.dumps(db_event)}\n\n"
+                if current_status in terminal_states:
+                    return
+
             while True:
                 try:
                     # Wait for event with timeout to periodically poll DB status
@@ -588,23 +716,25 @@ async def stream_job_events(job_id: str, request: Request) -> StreamingResponse:
                 except TimeoutError:
                     # Check DB status periodically with session verification
                     with get_db_read() as conn:
-                        job = get_job(conn, job_id, session_id=session_id)
-                    if job:
-                        current_status = job.get("status")
+                        polled_job = get_job(conn, job_id, session_id=session_id)
+                    if polled_job:
+                        current_status = polled_job.get("status")
                         db_event = {
                             "job_id": job_id,
                             "status": current_status,
                             "stage": current_status,
-                            "progress": job.get("progress", 0),
-                            "speed": job.get("speed", 0.0),
-                            "eta": job.get("eta", 0),
-                            "title": job.get("title"),
-                            "current_title": job.get("title"),
-                            "current_track": job.get("title"),
+                            "progress": polled_job.get("progress", 0),
+                            "speed": polled_job.get("speed", 0.0),
+                            "eta": polled_job.get("eta", 0),
+                            "title": polled_job.get("title"),
+                            "current_title": polled_job.get("title"),
+                            "current_track": polled_job.get("title"),
                             "total_tracks": None,
                             "completed_tracks": None,
                             "track_index": None,
-                            "error_message": _sanitize_error_message(job.get("error_message", "")),
+                            "error_message": _sanitize_error_message(
+                                polled_job.get("error_message", "")
+                            ),
                         }
                         yield f"data: {json.dumps(db_event)}\n\n"
                         if current_status in terminal_states:
@@ -617,16 +747,22 @@ async def stream_job_events(job_id: str, request: Request) -> StreamingResponse:
         finally:
             if context:
                 context.remove_listener(on_event)
+            _release_sse_slot_once()
 
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
+    try:
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={
+                **rate_headers,
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+    except BaseException:
+        _release_sse_slot_once()
+        raise
 
 
 def _build_content_disposition(filename: str) -> str:
@@ -655,6 +791,12 @@ def _iter_file_range(
 @router.get("/downloads/{job_id}/file")
 async def download_job_file(job_id: str, request: Request) -> Response:
     """Delivers the completed audio track or playlist ZIP archive to verified session owner."""
+    manager = get_job_manager()
+    rate_headers = _enforce_rate_limit(
+        manager.download_rate_limiter,
+        request,
+        detail_message="Download rate limit exceeded. Please wait before retrying.",
+    )
     session_id, _ = get_or_create_session_id(request)
     with get_db_read() as conn:
         job = get_job(conn, job_id, session_id=session_id)
@@ -663,6 +805,7 @@ async def download_job_file(job_id: str, request: Request) -> Response:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": ErrorCode.JOB_NOT_FOUND.value, "message": "Job not found"},
+            headers=rate_headers,
         )
 
     if job.get("status") != JobStatus.COMPLETED.value:
@@ -672,6 +815,7 @@ async def download_job_file(job_id: str, request: Request) -> Response:
                 "code": ErrorCode.INTERNAL_ERROR.value,
                 "message": f"Job is not completed yet (current status: {job.get('status')})",
             },
+            headers=rate_headers,
         )
 
     file_path_str = job.get("file_path")
@@ -682,6 +826,7 @@ async def download_job_file(job_id: str, request: Request) -> Response:
                 "code": ErrorCode.JOB_NOT_FOUND.value,
                 "message": "Completed file path missing",
             },
+            headers=rate_headers,
         )
 
     file_path = Path(file_path_str)
@@ -698,11 +843,13 @@ async def download_job_file(job_id: str, request: Request) -> Response:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"code": ErrorCode.JOB_NOT_FOUND.value, "message": "Access denied."},
+                headers=rate_headers,
             )
     except (ValueError, RuntimeError) as e:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={"code": ErrorCode.JOB_NOT_FOUND.value, "message": "Invalid file path."},
+            headers=rate_headers,
         ) from e
 
     if not resolved_file.exists() or not resolved_file.is_file():
@@ -712,6 +859,7 @@ async def download_job_file(job_id: str, request: Request) -> Response:
                 "code": ErrorCode.JOB_NOT_FOUND.value,
                 "message": "Completed file no longer exists on storage",
             },
+            headers=rate_headers,
         )
 
     # Determine accurate media type & clean attachment filename (M19 MIME matrix)
@@ -745,6 +893,7 @@ async def download_job_file(job_id: str, request: Request) -> Response:
                     "message": str(err),
                 },
                 headers={
+                    **rate_headers,
                     "Content-Range": f"bytes */{file_size}",
                     "Accept-Ranges": "bytes",
                 },
@@ -756,6 +905,7 @@ async def download_job_file(job_id: str, request: Request) -> Response:
             status_code=status.HTTP_206_PARTIAL_CONTENT,
             media_type=media_type,
             headers={
+                **rate_headers,
                 "Accept-Ranges": "bytes",
                 "Content-Range": f"bytes {start}-{end}/{file_size}",
                 "Content-Length": str(content_length),
@@ -767,7 +917,7 @@ async def download_job_file(job_id: str, request: Request) -> Response:
         path=resolved_file,
         filename=filename,
         media_type=media_type,
-        headers={"Accept-Ranges": "bytes"},
+        headers={**rate_headers, "Accept-Ranges": "bytes"},
     )
 
 
