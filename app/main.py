@@ -5,6 +5,7 @@ mounting REST & SSE API routers, and managing background worker and janitor life
 """
 
 import logging
+import os
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -17,7 +18,16 @@ from fastapi.staticfiles import StaticFiles
 from app.api.v1.endpoints import get_job_manager
 from app.api.v1.endpoints import router as api_v1_router
 from app.core.config import settings
-from app.core.logging import setup_logging
+from app.core.logging import (
+    generate_request_id,
+    get_request_id,
+    is_valid_request_id,
+    reset_request_id,
+    set_request_id,
+    setup_logging,
+)
+from app.core.security import is_trusted_proxy, normalize_client_ip
+from app.core.session import get_or_create_session_id, set_session_cookie
 from app.db.database import ensure_db_initialized
 from app.engine.janitor import JanitorDaemon
 
@@ -31,9 +41,22 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Manages application startup and shutdown lifecycles."""
     logger.info("Initializing SONORA application background services...")
 
-    # Ensure storage directories exist
-    settings.TEMP_DIR.mkdir(parents=True, exist_ok=True)
-    settings.COMPLETED_DIR.mkdir(parents=True, exist_ok=True)
+    # Ensure storage directories exist and are writable by runtime user (OPS-01)
+    try:
+        settings.TEMP_DIR.mkdir(parents=True, exist_ok=True)
+        settings.COMPLETED_DIR.mkdir(parents=True, exist_ok=True)
+        # Test write access to prevent silent permission crashes
+        test_file = settings.TEMP_DIR / ".write_probe"
+        test_file.touch()
+        test_file.unlink()
+    except PermissionError as pe:
+        logger.critical(
+            "Permission denied while initializing storage directories under '%s'. "
+            "Ensure the runtime user (UID 1000) has write access to the mounted volume: %s",
+            settings.DATA_DIR,
+            pe,
+        )
+        raise
 
     # Initialize database schema upfront before any background worker or request
     ensure_db_initialized(settings.DB_PATH)
@@ -84,9 +107,63 @@ app.add_middleware(
 
 
 @app.middleware("http")
+async def correlation_id_middleware(request: Request, call_next: object) -> Response:
+    """Extracts/generates correlation ID, binds to context, and sets response header (LOG-01)."""
+    raw_header = request.headers.get("x-request-id")
+    if raw_header and is_valid_request_id(raw_header):
+        request_id = raw_header.strip()
+    else:
+        request_id = generate_request_id()
+
+    request.state.request_id = request_id
+    token = set_request_id(request_id)
+
+    try:
+        response: Response = await call_next(request)  # type: ignore[misc]
+        response.headers["X-Request-ID"] = request_id
+        return response
+    finally:
+        reset_request_id(token)
+
+
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+    "font-src 'self' https://fonts.gstatic.com; "
+    "img-src 'self' data: https:; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'"
+)
+
+
+def _is_https_request(request: Request) -> bool:
+    """Returns True when request arrived via HTTPS or a trusted TLS-terminating proxy."""
+    if request.url.scheme == "https":
+        return True
+    peer_host = request.client.host if request.client else None
+    normalized_peer = normalize_client_ip(peer_host)
+    if normalized_peer and is_trusted_proxy(normalized_peer):
+        forwarded_proto = (
+            request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+        )
+        if forwarded_proto == "https":
+            return True
+    return False
+
+
+@app.middleware("http")
 async def security_and_robots_headers_middleware(request: Request, call_next: object) -> Response:
-    """Injects defense-in-depth security headers and X-Robots-Tag directives on responses."""
+    """Injects defense-in-depth security headers, anonymous session cookies, and X-Robots-Tag."""
+    session_id, is_new = get_or_create_session_id(request)
     response: Response = await call_next(request)  # type: ignore[misc]
+
+    # Attach session cookie if new or missing from client request cookies
+    if is_new or settings.SESSION_COOKIE_NAME not in request.cookies:
+        set_session_cookie(response, session_id, request)
 
     if settings.ENABLE_SECURITY_HEADERS:
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -96,6 +173,11 @@ async def security_and_robots_headers_middleware(request: Request, call_next: ob
             "camera=(), microphone=(), geolocation=(), payment=()"
         )
         response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+        response.headers["Content-Security-Policy"] = CONTENT_SECURITY_POLICY
+        if settings.HSTS_MAX_AGE_SECONDS > 0 and _is_https_request(request):
+            response.headers["Strict-Transport-Security"] = (
+                f"max-age={settings.HSTS_MAX_AGE_SECONDS}; includeSubDomains"
+            )
 
     # Strict noindex on private API endpoints, jobs, and file downloads
     path = request.url.path
@@ -153,13 +235,13 @@ async def readiness_probe() -> JSONResponse:
         checks["database"] = "unhealthy"
         is_ready = False
 
-    # 2. Storage check
+    # 2. Non-mutating storage check (M34 / M42)
     try:
-        settings.TEMP_DIR.mkdir(parents=True, exist_ok=True)
-        settings.COMPLETED_DIR.mkdir(parents=True, exist_ok=True)
-        probe_file = settings.TEMP_DIR / ".readyz_probe"
-        probe_file.write_text("probe", encoding="utf-8")
-        probe_file.unlink(missing_ok=True)
+        for storage_dir in (settings.TEMP_DIR, settings.COMPLETED_DIR):
+            if not storage_dir.exists() or not storage_dir.is_dir():
+                raise OSError(f"Storage directory unavailable: {storage_dir}")
+            if not os.access(storage_dir, os.R_OK | os.W_OK | os.X_OK):
+                raise PermissionError(f"Storage directory not accessible: {storage_dir}")
         checks["storage"] = "healthy"
     except Exception as e:
         logger.error("Readiness check storage failure: %s", e)
@@ -263,14 +345,23 @@ async def favicon() -> Response:
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-    """Global exception handler ensuring zero unhandled stack trace leakage."""
-    logger.error("Unhandled Exception on %s: %s", request.url.path, exc, exc_info=True)
+    """Global exception handler ensuring zero unhandled stack trace leakage (LOG-01)."""
+    req_id = (
+        getattr(request.state, "request_id", None)
+        or get_request_id()
+        or generate_request_id()
+    )
+    logger.error(
+        "Unhandled Exception on %s [req_id=%s]: %s", request.url.path, req_id, exc, exc_info=True
+    )
     return JSONResponse(
         status_code=500,
+        headers={"X-Request-ID": req_id},
         content={
             "status": "error",
             "code": "INTERNAL_ERROR",
             "message": "An unexpected server error occurred. Please try again later.",
+            "request_id": req_id,
         },
     )
 
