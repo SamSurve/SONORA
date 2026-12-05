@@ -6,8 +6,6 @@ and frontend markup / JS state machine integration.
 """
 
 import base64
-import struct
-import tempfile
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -15,12 +13,8 @@ import pytest
 from fastapi.testclient import TestClient
 from mutagen.flac import FLAC
 from mutagen.id3 import ID3
-from mutagen.mp4 import MP4
-from mutagen.oggopus import OggOpus
-from mutagen.wave import WAVE
 from pydantic import ValidationError
 
-from app.api.v1 import endpoints
 from app.core.constants import DownloadProfile
 from app.engine.audio_tagger import tag_audio_file
 from app.engine.janitor import cleanup_job_temp_dir, get_job_temp_dir
@@ -36,9 +30,20 @@ from app.services.job_manager import job_manager
 client = TestClient(app)
 
 # Minimal 1x1 valid sample images for tests
-SAMPLE_JPEG = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x01\x00`\x00`\x00\x00\xff\xdb\x00C\x00\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00\xff\xda\x00\x08\x01\x01\x00\x00?\x00\xbf\x00\xff\xd9"
-SAMPLE_PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
-SAMPLE_WEBP = b"RIFF\x1a\x00\x00\x00WEBPVP8 \x0e\x00\x00\x000\x01\x00\x9d\x01*\x01\x00\x01\x00\x00\x00"
+SAMPLE_JPEG = (
+    b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x01\x00`\x00`\x00\x00"
+    b"\xff\xdb\x00C\x00\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11"
+    b"\x00\xff\xda\x00\x08\x01\x01\x00\x00?\x00\xbf\x00\xff\xd9"
+)
+SAMPLE_PNG = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b"\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc\x00\x01\x00"
+    b"\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+SAMPLE_WEBP = (
+    b"RIFF\x1a\x00\x00\x00WEBPVP8 \x0e\x00\x00\x00"
+    b"0\x01\x00\x9d\x01*\x01\x00\x01\x00\x00\x00"
+)
 
 
 class TestMetadataOverrideModel:
@@ -225,7 +230,9 @@ class TestTaggingPrecedenceAndEngines:
 class TestApiMetadataOverrides:
     """Integration tests for JobSubmitRequest API with metadata and track overrides."""
 
-    def test_submit_job_with_metadata_overrides(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_submit_job_with_metadata_overrides(
+        self, monkeypatch: pytest.MonkeyPatch, mock_public_dns: None
+    ) -> None:
         """Verifies POST /api/v1/jobs accepts metadata_overrides and forwards to JobManager."""
         mock_submit = MagicMock()
         monkeypatch.setattr(job_manager._executor, "submit", mock_submit)
@@ -258,7 +265,7 @@ class TestApiMetadataOverrides:
         assert info["profile"] == DownloadProfile.AUDIOPHILE.value
 
     def test_submit_job_without_overrides_backward_compatible(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, mock_public_dns: None
     ) -> None:
         """Verifies existing client requests without metadata_overrides continue working."""
         mock_submit = MagicMock()
