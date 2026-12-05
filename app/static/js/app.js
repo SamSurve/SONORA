@@ -57,11 +57,14 @@
     elements.profileChips = document.querySelectorAll('.profile-chip');
     elements.profileNote = document.getElementById('profile-note');
     elements.formatChips = document.querySelectorAll('.format-chip');
+    elements.bitrateSelect = document.getElementById('bitrate-select');
     elements.qualityNote = document.getElementById('quality-note');
 
     elements.readyArtwork = document.getElementById('ready-artwork');
     elements.readyBadge = document.getElementById('ready-type-badge');
     elements.readyDuration = document.getElementById('ready-duration');
+    elements.readySourceQuality = document.getElementById('ready-source-quality');
+    elements.readyConversionWarning = document.getElementById('ready-conversion-warning');
     elements.metaTitle = document.getElementById('meta-title');
     elements.metaArtist = document.getElementById('meta-artist');
     elements.metaAlbum = document.getElementById('meta-album');
@@ -171,19 +174,227 @@
     raw_video: 'Preserves full video and audio stream in an MP4 container.',
   };
 
-  function selectProfileChip(chip) {
-    if (!elements.profileChips) return;
-    elements.profileChips.forEach((c) => {
+  function setChipGroupSelection(chips, activeChip) {
+    if (!chips || chips.length === 0) return;
+    chips.forEach((c) => {
       c.classList.remove('active');
       c.setAttribute('aria-checked', 'false');
       c.setAttribute('tabindex', '-1');
     });
-    chip.classList.add('active');
-    chip.setAttribute('aria-checked', 'true');
-    chip.setAttribute('tabindex', '0');
+    if (activeChip) {
+      activeChip.classList.add('active');
+      activeChip.setAttribute('aria-checked', 'true');
+      activeChip.setAttribute('tabindex', '0');
+    } else if (chips[0]) {
+      chips[0].setAttribute('tabindex', '0');
+    }
+  }
+
+  function findChipByAttr(chips, attrName, attrValue) {
+    if (!chips) return null;
+    return Array.from(chips).find((c) => c.getAttribute(attrName) === attrValue) || null;
+  }
+
+  function populateBitrateOptions(format, activeQuality) {
+    if (!elements.bitrateSelect) return;
+    const fmt = String(format || 'mp3_320').toLowerCase();
+    let options = [];
+    let isDisabled = false;
+
+    if (fmt.startsWith('mp3')) {
+      options = [
+        { value: '320', label: '320 kbps CBR' },
+        { value: '256', label: '256 kbps CBR' },
+        { value: '192', label: '192 kbps CBR' },
+        { value: '128', label: '128 kbps CBR' },
+        { value: 'v0', label: 'VBR V0 (~245 kbps)' },
+      ];
+    } else if (fmt === 'm4a') {
+      options = [
+        { value: 'best', label: 'Direct Stream Copy (Native AAC)' },
+        { value: '320', label: '320 kbps AAC' },
+        { value: '256', label: '256 kbps AAC' },
+        { value: '192', label: '192 kbps AAC' },
+        { value: '128', label: '128 kbps AAC' },
+      ];
+    } else if (fmt === 'opus') {
+      options = [
+        { value: 'best', label: 'Direct Stream Copy (Native Opus)' },
+        { value: '320', label: '320 kbps Opus' },
+        { value: '256', label: '256 kbps Opus' },
+        { value: '192', label: '192 kbps Opus' },
+        { value: '128', label: '128 kbps Opus' },
+      ];
+    } else if (fmt === 'ogg' || fmt === 'aac') {
+      const tag = fmt.toUpperCase();
+      options = [
+        { value: '320', label: `320 kbps ${tag}` },
+        { value: '256', label: `256 kbps ${tag}` },
+        { value: '192', label: `192 kbps ${tag}` },
+        { value: '128', label: `128 kbps ${tag}` },
+        { value: 'best', label: `Source Default ${tag}` },
+      ];
+    } else if (fmt === 'flac' || fmt === 'wav') {
+      options = [
+        {
+          value: 'lossless',
+          label: fmt === 'flac' ? 'Lossless Container (FLAC)' : 'Uncompressed PCM (WAV)',
+        },
+      ];
+      isDisabled = true;
+    } else if (fmt === 'mp4') {
+      options = [{ value: 'best', label: 'Original Stream Copy (MP4)' }];
+      isDisabled = true;
+    }
+
+    elements.bitrateSelect.replaceChildren();
+    options.forEach((opt) => {
+      const el = document.createElement('option');
+      el.value = opt.value;
+      el.textContent = opt.label;
+      if (String(opt.value) === String(activeQuality)) {
+        el.selected = true;
+      }
+      elements.bitrateSelect.appendChild(el);
+    });
+    elements.bitrateSelect.disabled = isDisabled;
+  }
+
+  function isNativeCodecCompatible(targetFmt, sourceCodec) {
+    const fmt = String(targetFmt || '').toLowerCase();
+    const src = String(sourceCodec || '').toLowerCase();
+    if (!src) return true;
+    if (fmt === 'opus' || fmt === 'native_opus') {
+      return src.includes('opus');
+    }
+    if (fmt === 'm4a' || fmt === 'native_m4a') {
+      return src.includes('aac') || src.includes('mp4a');
+    }
+    return true;
+  }
+
+  function updateQualityNoteForFormat(format, profile) {
+    if (!elements.qualityNote) return;
+    const srcCodec = context.metadata?.source_audio_codec || '';
+    if (profile === 'space_saver') {
+      elements.qualityNote.textContent =
+        'Space Saver profile: transcodes audio to compact M4A/AAC at 128 kbps.';
+    } else if (profile === 'raw_video' || format === 'mp4') {
+      elements.qualityNote.textContent =
+        'Raw Video profile: preserves full MP4 video and audio streams without audio extraction.';
+    } else if (
+      (format === 'm4a' || format === 'opus' || (format && format.startsWith('native_'))) &&
+      (!context.quality || context.quality === 'best' || context.quality === 'native')
+    ) {
+      if (!isNativeCodecCompatible(format, srcCodec)) {
+        elements.qualityNote.textContent =
+          `Source audio is ${srcCodec.toUpperCase()}, so ${format.toUpperCase()} requires lossy re-encoding.`;
+      } else {
+        elements.qualityNote.textContent =
+          'Direct Stream Copy preserves raw source audio without re-encoding loss.';
+      }
+    } else if (format === 'flac' || format === 'wav') {
+      elements.qualityNote.textContent =
+        `Encapsulates decoded source audio into ${format.toUpperCase()} without restoring lost frequencies.`;
+    } else if (format === 'ogg') {
+      elements.qualityNote.textContent =
+        `Transcodes audio to OGG Vorbis (${context.quality || '192'} kbps) for open player support.`;
+    } else if (format === 'aac') {
+      elements.qualityNote.textContent =
+        `Transcodes audio to standalone AAC ADTS (${context.quality || '256'} kbps).`;
+    } else {
+      elements.qualityNote.textContent =
+        'Transcodes audio to selected lossy bitrate without enhancing source acoustic detail.';
+    }
+  }
+
+  function syncFormatChipForProfile(profile) {
+    const profileToFormat = {
+      audiophile: { format: 'flac', quality: 'lossless', formatChip: 'flac' },
+      standard: { format: 'mp3_320', quality: '320', formatChip: 'mp3_320' },
+      space_saver: { format: 'm4a', quality: '128', formatChip: 'm4a' },
+      raw_video: { format: 'mp4', quality: 'best', formatChip: null },
+    };
+    const mapping = profileToFormat[profile] || profileToFormat.standard;
+    context.targetFormat = mapping.format;
+    context.quality = mapping.quality;
+
+    const matchingFormatChip = mapping.formatChip
+      ? findChipByAttr(elements.formatChips, 'data-format', mapping.formatChip)
+      : null;
+    setChipGroupSelection(elements.formatChips, matchingFormatChip);
+    populateBitrateOptions(context.targetFormat, context.quality);
+    updateQualityNoteForFormat(context.targetFormat, profile);
+  }
+
+  function updateReadyQualityDisclosure() {
+    if (elements.readySourceQuality && context.metadata) {
+      elements.readySourceQuality.textContent =
+        context.metadata.source_quality_note ||
+        'Source stream metadata not reported before download.';
+    }
+
+    if (!elements.readyConversionWarning) return;
+    if (!context.metadata) {
+      elements.readyConversionWarning.style.display = 'none';
+      elements.readyConversionWarning.textContent = '';
+      return;
+    }
+
+    const fmt = String(context.targetFormat || 'mp3_320').toLowerCase();
+    let q = String(context.quality || '').toLowerCase();
+    if (!q && fmt.startsWith('mp3_')) {
+      q = fmt.slice(4) === 'vbr' ? 'v0' : fmt.slice(4);
+    }
+    const srcCodec = String(context.metadata.source_audio_codec || '').toLowerCase();
+    const srcBitrate = Number(context.metadata.source_audio_bitrate_kbps || 0);
+    const isSourceLossless = context.metadata.is_source_lossless === true;
+    let warningText = '';
+
+    if ((fmt === 'flac' || fmt === 'wav') && !isSourceLossless) {
+      const srcDesc = srcBitrate
+        ? `~${Math.round(srcBitrate)} kbps ${srcCodec || 'lossy'}`
+        : srcCodec || 'lossy streamed';
+      warningText =
+        `Lossy-to-${fmt.toUpperCase()} notice: encapsulates ${srcDesc} source audio ` +
+        'into a lossless container without restoring discarded frequencies.';
+    } else if (
+      (fmt === 'opus' || fmt === 'native_opus' || fmt === 'm4a' || fmt === 'native_m4a') &&
+      (!q || q === 'best' || q === 'native') &&
+      srcCodec &&
+      !isNativeCodecCompatible(fmt, srcCodec)
+    ) {
+      const targetLabel = fmt.replace('native_', '').toUpperCase();
+      warningText =
+        `Source audio is ${srcCodec.toUpperCase()}, so converting to ${targetLabel} ` +
+        'requires lossy re-encoding instead of direct stream copy.';
+    } else if (fmt !== 'mp4' && srcBitrate > 0) {
+      const targetNum = q === 'v0' ? 245 : parseInt(q, 10) || 0;
+      if (targetNum > srcBitrate + 8) {
+        const targetLabel = q === 'v0' ? 'VBR V0 (~245 kbps)' : `${targetNum} kbps`;
+        warningText =
+          `Acoustic honesty notice: target bitrate (${targetLabel}) exceeds ` +
+          `source (~${Math.round(srcBitrate)} kbps); re-encoding cannot increase detail.`;
+      }
+    }
+
+    if (warningText) {
+      elements.readyConversionWarning.textContent = warningText;
+      elements.readyConversionWarning.style.display = 'block';
+    } else {
+      elements.readyConversionWarning.textContent = '';
+      elements.readyConversionWarning.style.display = 'none';
+    }
+  }
+
+  function selectProfileChip(chip) {
+    if (!elements.profileChips) return;
+    setChipGroupSelection(elements.profileChips, chip);
 
     const profile = chip.getAttribute('data-profile') || 'standard';
     context.selectedProfile = profile;
+    syncFormatChipForProfile(profile);
+    updateReadyQualityDisclosure();
 
     if (elements.profileNote && profileNotes[profile]) {
       elements.profileNote.textContent = profileNotes[profile];
@@ -221,32 +432,84 @@
 
   // Format & Quality Selection Panel Handler (MED-07 Keyboard & Radio Semantics)
   function selectFormatChip(chip) {
-    elements.formatChips.forEach((c) => {
-      c.classList.remove('active');
-      c.setAttribute('aria-checked', 'false');
-      c.setAttribute('tabindex', '-1');
-    });
-    chip.classList.add('active');
-    chip.setAttribute('aria-checked', 'true');
-    chip.setAttribute('tabindex', '0');
+    setChipGroupSelection(elements.formatChips, chip);
 
     context.targetFormat = chip.getAttribute('data-format');
     context.quality = chip.getAttribute('data-quality');
 
-    if (
-      context.targetFormat.startsWith('native_') ||
-      context.targetFormat === 'm4a' ||
-      context.targetFormat === 'opus'
-    ) {
-      elements.qualityNote.textContent =
-        'Direct Stream Copy preserves raw source audio without re-encoding loss.';
+    if (context.targetFormat === 'mp3_320') {
+      const standardChip = findChipByAttr(elements.profileChips, 'data-profile', 'standard');
+      setChipGroupSelection(elements.profileChips, standardChip);
+      context.selectedProfile = 'standard';
+      if (elements.profileNote) {
+        elements.profileNote.textContent = profileNotes.standard;
+      }
     } else if (context.targetFormat === 'flac') {
-      elements.qualityNote.textContent =
-        'Encapsulates source audio into a FLAC lossless container without upscaling.';
+      const audiophileChip = findChipByAttr(elements.profileChips, 'data-profile', 'audiophile');
+      setChipGroupSelection(elements.profileChips, audiophileChip);
+      context.selectedProfile = 'audiophile';
+      if (elements.profileNote) {
+        elements.profileNote.textContent = profileNotes.audiophile;
+      }
     } else {
-      elements.qualityNote.textContent =
-        'Transcodes audio to universal MP3 format for broad playback support.';
+      setChipGroupSelection(elements.profileChips, null);
+      context.selectedProfile = null;
+      if (elements.profileNote) {
+        elements.profileNote.textContent =
+          'Custom audio format selected — preset profile override cleared.';
+      }
     }
+
+    populateBitrateOptions(context.targetFormat, context.quality);
+    updateQualityNoteForFormat(context.targetFormat, context.selectedProfile);
+    updateReadyQualityDisclosure();
+  }
+
+  function initBitrateSelection() {
+    if (!elements.bitrateSelect) return;
+    populateBitrateOptions(context.targetFormat, context.quality);
+    elements.bitrateSelect.addEventListener('change', () => {
+      const selectedBitrate = elements.bitrateSelect.value;
+      context.quality = selectedBitrate;
+
+      if (context.targetFormat && context.targetFormat.startsWith('mp3')) {
+        context.targetFormat =
+          selectedBitrate === 'v0' ? 'mp3_vbr' : `mp3_${selectedBitrate}`;
+        const mp3Chip =
+          findChipByAttr(elements.formatChips, 'data-format', context.targetFormat) ||
+          findChipByAttr(elements.formatChips, 'data-format', 'mp3_320');
+        setChipGroupSelection(elements.formatChips, mp3Chip);
+
+        if (selectedBitrate === '320') {
+          const stdChip = findChipByAttr(elements.profileChips, 'data-profile', 'standard');
+          setChipGroupSelection(elements.profileChips, stdChip);
+          context.selectedProfile = 'standard';
+          if (elements.profileNote) elements.profileNote.textContent = profileNotes.standard;
+        } else {
+          setChipGroupSelection(elements.profileChips, null);
+          context.selectedProfile = null;
+          if (elements.profileNote) {
+            elements.profileNote.textContent =
+              'Custom audio bitrate selected — preset profile override cleared.';
+          }
+        }
+      } else if (context.targetFormat === 'm4a' && selectedBitrate === '128') {
+        const saverChip = findChipByAttr(elements.profileChips, 'data-profile', 'space_saver');
+        setChipGroupSelection(elements.profileChips, saverChip);
+        context.selectedProfile = 'space_saver';
+        if (elements.profileNote) elements.profileNote.textContent = profileNotes.space_saver;
+      } else {
+        setChipGroupSelection(elements.profileChips, null);
+        context.selectedProfile = null;
+        if (elements.profileNote) {
+          elements.profileNote.textContent =
+            'Custom audio bitrate selected — preset profile override cleared.';
+        }
+      }
+
+      updateQualityNoteForFormat(context.targetFormat, context.selectedProfile);
+      updateReadyQualityDisclosure();
+    });
   }
 
   function initFormatSelection() {
@@ -399,6 +662,8 @@
       elements.readyDuration.textContent = formatDuration(data.duration_seconds || 0);
     }
 
+    updateReadyQualityDisclosure();
+
     if (data.thumbnail_url) {
       elements.readyArtwork.src = data.thumbnail_url;
       elements.dlArtwork.src = data.thumbnail_url;
@@ -550,6 +815,16 @@
 
   // Artwork Dropzone & File Upload Controller
   function initArtworkHandlers() {
+    [elements.readyArtwork, elements.dlArtwork].forEach((imgEl) => {
+      if (imgEl) {
+        imgEl.addEventListener('error', () => {
+          if (imgEl.src !== FALLBACK_ARTWORK_SVG) {
+            imgEl.src = FALLBACK_ARTWORK_SVG;
+          }
+        });
+      }
+    });
+
     if (!elements.artworkFileInput || !elements.uploadArtworkBtn) return;
 
     elements.uploadArtworkBtn.addEventListener('click', () => {
@@ -741,7 +1016,7 @@
         url: context.metadata.url,
         format: context.targetFormat,
         quality: context.quality,
-        profile: context.selectedProfile || 'standard',
+        profile: context.selectedProfile,
         is_playlist: context.metadata.is_playlist,
         selected_indices: context.selectedTrackIndices,
         title: displayTitle,
@@ -919,13 +1194,49 @@
   async function cancelDownload() {
     if (!context.currentJobId) return;
 
+    if (elements.cancelDownloadBtn) {
+      elements.cancelDownloadBtn.disabled = true;
+      elements.cancelDownloadBtn.textContent = 'Cancelling...';
+    }
+
     try {
-      await fetch(`/api/v1/jobs/${context.currentJobId}/cancel`, { method: 'POST' });
-    } catch (err) {
-      console.error('Cancellation error:', err);
-    } finally {
+      const response = await fetch(`/api/v1/jobs/${context.currentJobId}/cancel`, {
+        method: 'POST',
+      });
+      let json = null;
+      try {
+        json = await response.json();
+      } catch (_parseErr) {
+        json = null;
+      }
+
+      if (!response.ok) {
+        const msg =
+          json?.detail?.message || `Failed to cancel download (HTTP ${response.status}).`;
+        if (response.status === 404) {
+          closeSSE();
+          showError(msg);
+        } else if (elements.dlStatusText) {
+          elements.dlStatusText.textContent = msg;
+        } else {
+          showError(msg);
+        }
+        return;
+      }
+
       closeSSE();
       setState(States.CANCELLED);
+    } catch (err) {
+      console.error('Cancellation error:', err);
+      if (elements.dlStatusText) {
+        elements.dlStatusText.textContent =
+          'Network error while cancelling download. Please try again.';
+      }
+    } finally {
+      if (elements.cancelDownloadBtn) {
+        elements.cancelDownloadBtn.disabled = false;
+        elements.cancelDownloadBtn.textContent = 'Cancel Download';
+      }
     }
   }
 
@@ -1067,6 +1378,28 @@
   }
 
   // =========================================================================
+  // UTILITIES & DEBOUNCE CONTROLLER (UI-01)
+  // =========================================================================
+
+  function debounce(func, waitMs = 250) {
+    let timeoutId = null;
+    const debounced = function (...args) {
+      clearTimeout(timeoutId);
+      timeoutId = setTimeout(() => {
+        timeoutId = null;
+        func.apply(this, args);
+      }, waitMs);
+    };
+    debounced.cancel = function () {
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+    };
+    return debounced;
+  }
+
+  // =========================================================================
   // LIBRARY & HISTORY CONTROLLER
   // =========================================================================
 
@@ -1079,16 +1412,26 @@
     totalItems: 0,
     totalPages: 1,
     isLoading: false,
-    searchDebounceTimer: null,
-    requestId: 0,
+    searchGeneration: 0,
+    activeAbortController: null,
+    debouncedSearch: null,
   };
 
   async function fetchLibraryJobs() {
     if (!elements.libraryTbody) return;
 
-    const currentReqId = ++libraryState.requestId;
-    libraryState.isLoading = true;
+    // 1. Abort previous in-flight library search request
+    if (libraryState.activeAbortController) {
+      libraryState.activeAbortController.abort('superseded');
+      libraryState.activeAbortController = null;
+    }
 
+    // 2. Increment request generation guard & create new AbortController
+    const currentGeneration = ++libraryState.searchGeneration;
+    const controller = new AbortController();
+    libraryState.activeAbortController = controller;
+
+    libraryState.isLoading = true;
     if (elements.libraryLoading) elements.libraryLoading.style.display = 'flex';
     if (elements.libraryEmpty) elements.libraryEmpty.style.display = 'none';
 
@@ -1102,12 +1445,15 @@
       if (libraryState.profile) params.append('profile', libraryState.profile);
       if (libraryState.searchQuery) params.append('q', libraryState.searchQuery);
 
-      const res = await fetch(`/api/v1/jobs?${params.toString()}`);
+      const res = await fetch(`/api/v1/jobs?${params.toString()}`, {
+        signal: controller.signal,
+      });
+
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = await res.json();
 
-      // Guard against out-of-order stale responses
-      if (currentReqId !== libraryState.requestId) return;
+      // 3. Stale response guard: Ignore out-of-order responses from superseded requests
+      if (currentGeneration !== libraryState.searchGeneration) return;
 
       const data = json.data || {};
       const items = data.items || [];
@@ -1119,13 +1465,21 @@
       renderLibraryTable(items);
       updateLibraryPagination(pagination);
     } catch (err) {
+      // 4. Silently ignore intentional abort cancellations without showing error UI
+      if (err.name === 'AbortError' || controller.signal.aborted) {
+        return;
+      }
+
       console.error('Failed to fetch library jobs:', err);
-      if (currentReqId === libraryState.requestId && elements.libraryTbody) {
+      // Only render error UI if this is still the active generation
+      if (currentGeneration === libraryState.searchGeneration && elements.libraryTbody) {
         elements.libraryTbody.innerHTML = `<tr><td colspan="6" class="text-center" style="padding: 2rem; color: #ef4444;">Failed to load library history. Please try refreshing.</td></tr>`;
       }
     } finally {
-      if (currentReqId === libraryState.requestId) {
+      // 5. Cleanup loading state only for the active generation
+      if (currentGeneration === libraryState.searchGeneration) {
         libraryState.isLoading = false;
+        libraryState.activeAbortController = null;
         if (elements.libraryLoading) elements.libraryLoading.style.display = 'none';
       }
     }
@@ -1176,7 +1530,7 @@
       tr.innerHTML = `
         <td>
           <div class="job-title-cell">
-            <a href="javascript:void(0)" class="job-title-text view-details-btn" data-id="${job.id}" title="${escapeHtml(title)}">${escapeHtml(title)}</a>
+            <a href="#" class="job-title-text view-details-btn" data-id="${job.id}" title="${escapeHtml(title)}">${escapeHtml(title)}</a>
             <span class="job-meta-text">ID: ${shortId} • <a href="${escapeHtml(job.url)}" target="_blank" rel="noopener noreferrer" style="color:inherit;text-decoration:underline;">Source</a></span>
           </div>
         </td>
@@ -1205,7 +1559,8 @@
 
     // Attach listeners for dynamic row action buttons
     elements.libraryTbody.querySelectorAll('.view-details-btn').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
         const jobId = btn.getAttribute('data-id');
         if (jobId) showJobDetailsModal(jobId);
       });
@@ -1383,9 +1738,12 @@
         context.currentJobId = newJob.id;
         setState(States.DOWNLOADING);
         elements.dlTitle.textContent = newJob.title || 'Processing Retry Download...';
+        if (elements.dlStatusText) {
+          elements.dlStatusText.textContent = 'Enqueuing job...';
+        }
         elements.progressBarFill.style.width = '0%';
         elements.progressPercent.textContent = '0%';
-        initSSE(newJob.id);
+        connectSSE(newJob.id);
         window.scrollTo({ top: 0, behavior: 'smooth' });
       }
     } catch (err) {
@@ -1402,25 +1760,33 @@
   function initLibrary() {
     if (!elements.librarySearch) return;
 
+    // Initialize 250ms debounced search handler (UI-01)
+    if (libraryState.debouncedSearch) {
+      libraryState.debouncedSearch.cancel();
+    }
+
+    libraryState.debouncedSearch = debounce((query) => {
+      libraryState.searchQuery = query;
+      libraryState.page = 1;
+      fetchLibraryJobs();
+    }, 250);
+
     // Search input debounced handler
     elements.librarySearch.addEventListener('input', () => {
       const query = elements.librarySearch.value.trim();
       if (elements.libraryClearSearch) {
         elements.libraryClearSearch.style.display = query ? 'block' : 'none';
       }
-
-      clearTimeout(libraryState.searchDebounceTimer);
-      libraryState.searchDebounceTimer = setTimeout(() => {
-        libraryState.searchQuery = query;
-        libraryState.page = 1;
-        fetchLibraryJobs();
-      }, 300);
+      libraryState.debouncedSearch(query);
     });
 
     if (elements.libraryClearSearch) {
       elements.libraryClearSearch.addEventListener('click', () => {
         elements.librarySearch.value = '';
         elements.libraryClearSearch.style.display = 'none';
+        if (libraryState.debouncedSearch) {
+          libraryState.debouncedSearch.cancel();
+        }
         libraryState.searchQuery = '';
         libraryState.page = 1;
         fetchLibraryJobs();
@@ -1430,6 +1796,7 @@
     // Status filter
     if (elements.libraryStatusFilter) {
       elements.libraryStatusFilter.addEventListener('change', () => {
+        if (libraryState.debouncedSearch) libraryState.debouncedSearch.cancel();
         libraryState.status = elements.libraryStatusFilter.value;
         libraryState.page = 1;
         fetchLibraryJobs();
@@ -1439,6 +1806,7 @@
     // Profile filter
     if (elements.libraryProfileFilter) {
       elements.libraryProfileFilter.addEventListener('change', () => {
+        if (libraryState.debouncedSearch) libraryState.debouncedSearch.cancel();
         libraryState.profile = elements.libraryProfileFilter.value;
         libraryState.page = 1;
         fetchLibraryJobs();
@@ -1448,6 +1816,7 @@
     // Refresh button
     if (elements.libraryRefreshBtn) {
       elements.libraryRefreshBtn.addEventListener('click', () => {
+        if (libraryState.debouncedSearch) libraryState.debouncedSearch.cancel();
         fetchLibraryJobs();
       });
     }
@@ -1456,6 +1825,7 @@
     if (elements.paginationPrev) {
       elements.paginationPrev.addEventListener('click', () => {
         if (libraryState.page > 1) {
+          if (libraryState.debouncedSearch) libraryState.debouncedSearch.cancel();
           libraryState.page -= 1;
           fetchLibraryJobs();
         }
@@ -1465,6 +1835,7 @@
     if (elements.paginationNext) {
       elements.paginationNext.addEventListener('click', () => {
         if (libraryState.page < libraryState.totalPages) {
+          if (libraryState.debouncedSearch) libraryState.debouncedSearch.cancel();
           libraryState.page += 1;
           fetchLibraryJobs();
         }
@@ -1562,6 +1933,7 @@
     initNavigation();
     initProfileSelection();
     initFormatSelection();
+    initBitrateSelection();
     initArtworkHandlers();
     initMetadataEditorHandlers();
     initInputHandlers();
