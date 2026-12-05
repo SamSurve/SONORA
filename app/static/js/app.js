@@ -698,7 +698,7 @@
 
   // Playlist Checklist Renderer & Track Focus Switcher
   function renderPlaylistItems(tracks) {
-    elements.playlistList.innerHTML = '';
+    elements.playlistList.replaceChildren();
     context.selectedTrackIndices = tracks.map((t) => t.index);
 
     elements.totalCount.textContent = tracks.length;
@@ -1248,8 +1248,14 @@
     elements.completedTitle.textContent = data.title || context.metadata?.title || 'Completed Audio File';
     elements.completedMeta.textContent = `Format: ${context.targetFormat.toUpperCase()} • Status: Ready`;
 
-    const downloadUrl = `/api/v1/downloads/${context.currentJobId}/file`;
-    elements.fileDownloadLink.href = downloadUrl;
+    const downloadUrl = sanitizeDownloadPath(
+      `/api/v1/downloads/${encodeURIComponent(context.currentJobId || '')}/file`
+    );
+    if (downloadUrl) {
+      elements.fileDownloadLink.href = downloadUrl;
+    } else {
+      elements.fileDownloadLink.removeAttribute('href');
+    }
   }
 
   // Error Helper
@@ -1419,6 +1425,59 @@
     debouncedSearch: null,
   };
 
+  function sanitizeExternalUrl(rawUrl) {
+    if (typeof rawUrl !== 'string') return null;
+    const trimmed = rawUrl.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.href;
+      }
+    } catch (_err) {
+      return null;
+    }
+    return null;
+  }
+
+  function sanitizeDownloadPath(rawUrl) {
+    if (typeof rawUrl !== 'string') return null;
+    const trimmed = rawUrl.trim();
+    if (
+      !trimmed ||
+      trimmed.startsWith('//') ||
+      trimmed.includes('\\') ||
+      /[\x00-\x1f\x7f]/.test(trimmed) ||
+      !trimmed.startsWith('/api/')
+    ) {
+      return null;
+    }
+    try {
+      const sentinelOrigin = 'https://sonora-origin.invalid';
+      const parsed = new URL(trimmed, sentinelOrigin);
+      if (parsed.origin !== sentinelOrigin || !parsed.pathname.startsWith('/api/')) {
+        return null;
+      }
+      const decodedPath = decodeURIComponent(parsed.pathname);
+      if (
+        !decodedPath.startsWith('/api/') ||
+        decodedPath.includes('\\') ||
+        /(?:^|\/)\.\.?(?:\/|$)/.test(decodedPath)
+      ) {
+        return null;
+      }
+      return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  function normalizeStatusToken(status, fallback = 'queued') {
+    if (typeof status !== 'string') return fallback;
+    const cleaned = status.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+    return cleaned || fallback;
+  }
+
   function showLibraryFeedback(message, isError = false) {
     if (!elements.libraryFeedback) return;
     if (!message) {
@@ -1494,7 +1553,15 @@
       console.error('Failed to fetch library jobs:', err);
       // Only render error UI if this is still the active generation
       if (currentGeneration === libraryState.searchGeneration && elements.libraryTbody) {
-        elements.libraryTbody.innerHTML = `<tr><td colspan="6" class="text-center" style="padding: 2rem; color: #ef4444;">Failed to load library history. Please try refreshing.</td></tr>`;
+        const errRow = document.createElement('tr');
+        const errCell = document.createElement('td');
+        errCell.colSpan = 6;
+        errCell.className = 'text-center';
+        errCell.style.padding = '2rem';
+        errCell.style.color = '#ef4444';
+        errCell.textContent = 'Failed to load library history. Please try refreshing.';
+        errRow.appendChild(errCell);
+        elements.libraryTbody.replaceChildren(errRow);
       }
     } finally {
       // 5. Cleanup loading state only for the active generation
@@ -1508,7 +1575,7 @@
 
   function renderLibraryTable(items) {
     if (!elements.libraryTbody) return;
-    elements.libraryTbody.innerHTML = '';
+    elements.libraryTbody.replaceChildren();
 
     if (items.length === 0) {
       if (elements.libraryEmpty) elements.libraryEmpty.style.display = 'flex';
@@ -1517,11 +1584,14 @@
 
     if (elements.libraryEmpty) elements.libraryEmpty.style.display = 'none';
 
+    const activeStatuses = ['queued', 'fetching_metadata', 'downloading', 'converting', 'tagging'];
+
     items.forEach((job) => {
       const tr = document.createElement('tr');
 
+      const jobId = typeof job.id === 'string' ? job.id : String(job.id || '');
       const title = job.title || 'Untitled Audio';
-      const shortId = (job.id || '').substring(0, 8);
+      const shortId = jobId.substring(0, 8);
       const isPlaylist = Boolean(job.is_playlist);
       const trackCount = job.track_count || (isPlaylist ? 'Multiple' : 1);
       const formattedDate = job.created_at
@@ -1533,73 +1603,160 @@
           })
         : '—';
 
-      const statusBadgeClass = `status-${job.status || 'queued'}`;
+      const statusText = job.status || 'queued';
+      const statusBadgeClass = `status-${normalizeStatusToken(statusText, 'queued')}`;
+      const safeSourceUrl = sanitizeExternalUrl(job.url);
+      const safeDownloadUrl = job.file_available ? sanitizeDownloadPath(job.download_url) : null;
 
-      let actionsHtml = `<button type="button" class="btn btn-secondary btn-sm view-details-btn" data-id="${escapeHtml(job.id)}" title="View details and tracks">Details</button>`;
+      // Column 1: Title & Metadata
+      const tdTitle = document.createElement('td');
+      const titleCell = document.createElement('div');
+      titleCell.className = 'job-title-cell';
 
-      if (job.file_available && job.download_url) {
-        actionsHtml += ` <a href="${escapeHtml(job.download_url)}" class="btn btn-primary btn-sm" download title="Download file">Download</a>`;
-      } else if (job.status === 'completed' && !job.file_available) {
-        actionsHtml += ` <span class="status-badge status-expired" title="File was purged from storage by Janitor">Purged</span>`;
-      }
-
-      const activeStatuses = ['queued', 'fetching_metadata', 'downloading', 'converting', 'tagging'];
-      if (!activeStatuses.includes(job.status)) {
-        actionsHtml += ` <button type="button" class="btn btn-secondary btn-sm retry-job-btn" data-id="${escapeHtml(job.id)}" title="Retry job">Retry</button>`;
-        actionsHtml += ` <button type="button" class="btn btn-danger-outline btn-sm delete-job-btn" data-id="${escapeHtml(job.id)}" title="Delete job and files">Delete</button>`;
-      }
-
-      tr.innerHTML = `
-        <td>
-          <div class="job-title-cell">
-            <a href="#" class="job-title-text view-details-btn" data-id="${escapeHtml(job.id)}" title="${escapeHtml(title)}">${escapeHtml(title)}</a>
-            <span class="job-meta-text">ID: ${shortId} • <a href="${escapeHtml(job.url)}" target="_blank" rel="noopener noreferrer" style="color:inherit;text-decoration:underline;">Source</a></span>
-          </div>
-        </td>
-        <td>
-          <div style="display:flex;flex-direction:column;gap:0.2rem;">
-            <span style="font-weight:600;text-transform:capitalize;">${escapeHtml(job.profile || 'standard')}</span>
-            <span style="font-size:0.75rem;color:var(--text-muted);">${escapeHtml((job.format || '').toUpperCase())}</span>
-          </div>
-        </td>
-        <td>
-          <span class="status-badge ${statusBadgeClass}">${escapeHtml(job.status || 'queued')}</span>
-        </td>
-        <td>
-          <span style="font-size:0.85rem;">${isPlaylist ? `${trackCount} tracks` : '1 track'}</span>
-        </td>
-        <td>
-          <span style="font-size:0.8rem;color:var(--text-muted);">${formattedDate}</span>
-        </td>
-        <td class="text-right">
-          <div class="library-actions">${actionsHtml}</div>
-        </td>
-      `;
-
-      elements.libraryTbody.appendChild(tr);
-    });
-
-    // Attach listeners for dynamic row action buttons
-    elements.libraryTbody.querySelectorAll('.view-details-btn').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
+      const titleLink = document.createElement('a');
+      titleLink.href = '#';
+      titleLink.className = 'job-title-text view-details-btn';
+      titleLink.setAttribute('data-id', jobId);
+      titleLink.title = title;
+      titleLink.textContent = title;
+      titleLink.addEventListener('click', (e) => {
         e.preventDefault();
-        const jobId = btn.getAttribute('data-id');
         if (jobId) showJobDetailsModal(jobId);
       });
-    });
 
-    elements.libraryTbody.querySelectorAll('.retry-job-btn').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const jobId = btn.getAttribute('data-id');
-        if (jobId) retryJob(jobId, btn);
-      });
-    });
+      const metaSpan = document.createElement('span');
+      metaSpan.className = 'job-meta-text';
+      metaSpan.appendChild(document.createTextNode(`ID: ${shortId} • `));
+      if (safeSourceUrl) {
+        const srcLink = document.createElement('a');
+        srcLink.href = safeSourceUrl;
+        srcLink.target = '_blank';
+        srcLink.rel = 'noopener noreferrer';
+        srcLink.style.color = 'inherit';
+        srcLink.style.textDecoration = 'underline';
+        srcLink.textContent = 'Source';
+        metaSpan.appendChild(srcLink);
+      } else {
+        const srcInvalid = document.createElement('span');
+        srcInvalid.textContent = 'Source';
+        srcInvalid.title = 'Invalid or unsupported source URL';
+        metaSpan.appendChild(srcInvalid);
+      }
 
-    elements.libraryTbody.querySelectorAll('.delete-job-btn').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const jobId = btn.getAttribute('data-id');
-        if (jobId) deleteJob(jobId, btn);
+      titleCell.appendChild(titleLink);
+      titleCell.appendChild(metaSpan);
+      tdTitle.appendChild(titleCell);
+      tr.appendChild(tdTitle);
+
+      // Column 2: Profile / Format
+      const tdProfile = document.createElement('td');
+      const profileWrap = document.createElement('div');
+      profileWrap.style.display = 'flex';
+      profileWrap.style.flexDirection = 'column';
+      profileWrap.style.gap = '0.2rem';
+
+      const profileSpan = document.createElement('span');
+      profileSpan.style.fontWeight = '600';
+      profileSpan.style.textTransform = 'capitalize';
+      profileSpan.textContent = job.profile || 'standard';
+
+      const formatSpan = document.createElement('span');
+      formatSpan.style.fontSize = '0.75rem';
+      formatSpan.style.color = 'var(--text-muted)';
+      formatSpan.textContent = (job.format || '').toUpperCase();
+
+      profileWrap.appendChild(profileSpan);
+      profileWrap.appendChild(formatSpan);
+      tdProfile.appendChild(profileWrap);
+      tr.appendChild(tdProfile);
+
+      // Column 3: Status Badge
+      const tdStatus = document.createElement('td');
+      const statusBadge = document.createElement('span');
+      statusBadge.className = `status-badge ${statusBadgeClass}`;
+      statusBadge.textContent = statusText;
+      tdStatus.appendChild(statusBadge);
+      tr.appendChild(tdStatus);
+
+      // Column 4: Tracks
+      const tdTracks = document.createElement('td');
+      const tracksSpan = document.createElement('span');
+      tracksSpan.style.fontSize = '0.85rem';
+      tracksSpan.textContent = isPlaylist ? `${trackCount} tracks` : '1 track';
+      tdTracks.appendChild(tracksSpan);
+      tr.appendChild(tdTracks);
+
+      // Column 5: Created Date
+      const tdDate = document.createElement('td');
+      const dateSpan = document.createElement('span');
+      dateSpan.style.fontSize = '0.8rem';
+      dateSpan.style.color = 'var(--text-muted)';
+      dateSpan.textContent = formattedDate;
+      tdDate.appendChild(dateSpan);
+      tr.appendChild(tdDate);
+
+      // Column 6: Actions
+      const tdActions = document.createElement('td');
+      tdActions.className = 'text-right';
+      const actionsWrap = document.createElement('div');
+      actionsWrap.className = 'library-actions';
+
+      const detailsBtn = document.createElement('button');
+      detailsBtn.type = 'button';
+      detailsBtn.className = 'btn btn-secondary btn-sm view-details-btn';
+      detailsBtn.setAttribute('data-id', jobId);
+      detailsBtn.title = 'View details and tracks';
+      detailsBtn.textContent = 'Details';
+      detailsBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        if (jobId) showJobDetailsModal(jobId);
       });
+      actionsWrap.appendChild(detailsBtn);
+
+      if (safeDownloadUrl) {
+        const dlAnchor = document.createElement('a');
+        dlAnchor.href = safeDownloadUrl;
+        dlAnchor.className = 'btn btn-primary btn-sm';
+        dlAnchor.setAttribute('download', '');
+        dlAnchor.title = 'Download file';
+        dlAnchor.textContent = 'Download';
+        actionsWrap.appendChild(dlAnchor);
+      } else if (job.status === 'completed' && !job.file_available) {
+        const purgedBadge = document.createElement('span');
+        purgedBadge.className = 'status-badge status-expired';
+        purgedBadge.title = 'File was purged from storage by Janitor';
+        purgedBadge.textContent = 'Purged';
+        actionsWrap.appendChild(purgedBadge);
+      }
+
+      if (!activeStatuses.includes(job.status)) {
+        const retryBtn = document.createElement('button');
+        retryBtn.type = 'button';
+        retryBtn.className = 'btn btn-secondary btn-sm retry-job-btn';
+        retryBtn.setAttribute('data-id', jobId);
+        retryBtn.title = 'Retry job';
+        retryBtn.textContent = 'Retry';
+        retryBtn.addEventListener('click', () => {
+          if (jobId) retryJob(jobId, retryBtn);
+        });
+        actionsWrap.appendChild(retryBtn);
+
+        const deleteBtn = document.createElement('button');
+        deleteBtn.type = 'button';
+        deleteBtn.className = 'btn btn-danger-outline btn-sm delete-job-btn';
+        deleteBtn.setAttribute('data-id', jobId);
+        deleteBtn.title = 'Delete job and files';
+        deleteBtn.textContent = 'Delete';
+        deleteBtn.addEventListener('click', () => {
+          if (jobId) deleteJob(jobId, deleteBtn);
+        });
+        actionsWrap.appendChild(deleteBtn);
+      }
+
+      tdActions.appendChild(actionsWrap);
+      tr.appendChild(tdActions);
+
+      elements.libraryTbody.appendChild(tr);
     });
   }
 
@@ -1627,14 +1784,32 @@
     }
   }
 
-  function escapeHtml(str) {
-    if (!str) return '';
-    return String(str)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#039;');
+  function createModalDetailItem(label, valueContent, options = {}) {
+    const item = document.createElement('div');
+    item.className = 'detail-item';
+    if (options.gridColumn) {
+      item.style.gridColumn = options.gridColumn;
+    }
+
+    const labelEl = document.createElement('span');
+    labelEl.className = 'detail-item-label';
+    labelEl.textContent = label;
+
+    const valueEl = document.createElement('span');
+    valueEl.className = 'detail-item-value';
+    if (options.fontFamily) valueEl.style.fontFamily = options.fontFamily;
+    if (options.fontSize) valueEl.style.fontSize = options.fontSize;
+    if (options.textTransform) valueEl.style.textTransform = options.textTransform;
+
+    if (valueContent instanceof Node) {
+      valueEl.appendChild(valueContent);
+    } else {
+      valueEl.textContent = valueContent;
+    }
+
+    item.appendChild(labelEl);
+    item.appendChild(valueEl);
+    return item;
   }
 
   async function showJobDetailsModal(jobId) {
@@ -1643,10 +1818,17 @@
     elements.jobDetailsModal.classList.add('active');
     elements.jobDetailsModal.setAttribute('aria-hidden', 'false');
     elements.modalJobTitle.textContent = 'Loading Job Details...';
-    elements.modalJobBody.innerHTML = '<div style="padding:2rem;text-align:center;"><div class="spinner-sm"></div></div>';
+
+    const loadingWrap = document.createElement('div');
+    loadingWrap.style.padding = '2rem';
+    loadingWrap.style.textAlign = 'center';
+    const spinner = document.createElement('div');
+    spinner.className = 'spinner-sm';
+    loadingWrap.appendChild(spinner);
+    elements.modalJobBody.replaceChildren(loadingWrap);
 
     try {
-      const res = await fetch(`/api/v1/jobs/${jobId}`);
+      const res = await fetch(`/api/v1/jobs/${encodeURIComponent(jobId)}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = await res.json();
       const job = json.data;
@@ -1655,74 +1837,129 @@
       elements.modalJobTitle.textContent = job.title || 'Job Details';
 
       const tracks = job.tracks || [];
+      const modalNodes = [];
 
-      let tracklistHtml = '';
-      if (tracks.length > 0) {
-        tracklistHtml = `
-          <div>
-            <div style="font-size:0.8rem;font-weight:700;margin-bottom:0.4rem;color:var(--text-secondary);text-transform:uppercase;">Tracks (${tracks.length})</div>
-            <div class="modal-tracklist">
-              ${tracks.map((t) => `
-                <div class="modal-track-row">
-                  <span>${t.track_index}. ${escapeHtml(t.track_title)}</span>
-                  <span class="status-badge status-${t.status || 'pending'}">${escapeHtml(t.status || 'pending')}</span>
-                </div>
-              `).join('')}
-            </div>
-          </div>
-        `;
+      const detailGrid = document.createElement('div');
+      detailGrid.className = 'detail-grid';
+
+      detailGrid.appendChild(
+        createModalDetailItem('Job ID', job.id || '', {
+          fontFamily: 'monospace',
+          fontSize: '0.75rem',
+        })
+      );
+
+      const modalStatusText = job.status || 'queued';
+      const modalStatusBadge = document.createElement('span');
+      modalStatusBadge.className = `status-badge status-${normalizeStatusToken(modalStatusText, 'queued')}`;
+      modalStatusBadge.textContent = modalStatusText;
+      detailGrid.appendChild(createModalDetailItem('Status', modalStatusBadge));
+
+      detailGrid.appendChild(
+        createModalDetailItem('Profile', job.profile || 'standard', {
+          textTransform: 'capitalize',
+        })
+      );
+
+      detailGrid.appendChild(
+        createModalDetailItem('Format / Quality', `${job.format || ''} (${job.quality || ''})`)
+      );
+
+      detailGrid.appendChild(
+        createModalDetailItem(
+          'Created At',
+          job.created_at ? new Date(job.created_at).toLocaleString() : '—'
+        )
+      );
+
+      detailGrid.appendChild(
+        createModalDetailItem(
+          'Completed At',
+          job.completed_at ? new Date(job.completed_at).toLocaleString() : '—'
+        )
+      );
+
+      const safeSourceUrl = sanitizeExternalUrl(job.url);
+      let sourceNode;
+      if (safeSourceUrl) {
+        const srcAnchor = document.createElement('a');
+        srcAnchor.href = safeSourceUrl;
+        srcAnchor.target = '_blank';
+        srcAnchor.rel = 'noopener noreferrer';
+        srcAnchor.style.color = 'var(--accent-violet)';
+        srcAnchor.style.textDecoration = 'underline';
+        srcAnchor.textContent = job.url || safeSourceUrl;
+        sourceNode = srcAnchor;
+      } else {
+        const srcSpan = document.createElement('span');
+        srcSpan.textContent = job.url || '—';
+        sourceNode = srcSpan;
       }
+      detailGrid.appendChild(
+        createModalDetailItem('Source URL', sourceNode, { gridColumn: '1/-1' })
+      );
 
-      let errorHtml = '';
+      modalNodes.push(detailGrid);
+
       if (job.error_message) {
-        errorHtml = `
-          <div style="padding:0.75rem;border-radius:var(--radius-sm);background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.3);color:#ef4444;font-size:0.82rem;">
-            <strong>Error:</strong> ${escapeHtml(job.error_message)}
-          </div>
-        `;
+        const errBanner = document.createElement('div');
+        errBanner.style.padding = '0.75rem';
+        errBanner.style.borderRadius = 'var(--radius-sm)';
+        errBanner.style.background = 'rgba(239,68,68,0.1)';
+        errBanner.style.border = '1px solid rgba(239,68,68,0.3)';
+        errBanner.style.color = '#ef4444';
+        errBanner.style.fontSize = '0.82rem';
+
+        const errLabel = document.createElement('strong');
+        errLabel.textContent = 'Error: ';
+        errBanner.appendChild(errLabel);
+        errBanner.appendChild(document.createTextNode(String(job.error_message)));
+        modalNodes.push(errBanner);
       }
 
-      elements.modalJobBody.innerHTML = `
-        <div class="detail-grid">
-          <div class="detail-item">
-            <span class="detail-item-label">Job ID</span>
-            <span class="detail-item-value" style="font-family:monospace;font-size:0.75rem;">${escapeHtml(job.id)}</span>
-          </div>
-          <div class="detail-item">
-            <span class="detail-item-label">Status</span>
-            <span class="detail-item-value"><span class="status-badge status-${job.status}">${escapeHtml(job.status)}</span></span>
-          </div>
-          <div class="detail-item">
-            <span class="detail-item-label">Profile</span>
-            <span class="detail-item-value" style="text-transform:capitalize;">${escapeHtml(job.profile || 'standard')}</span>
-          </div>
-          <div class="detail-item">
-            <span class="detail-item-label">Format / Quality</span>
-            <span class="detail-item-value">${escapeHtml(job.format)} (${escapeHtml(job.quality)})</span>
-          </div>
-          <div class="detail-item">
-            <span class="detail-item-label">Created At</span>
-            <span class="detail-item-value">${job.created_at ? new Date(job.created_at).toLocaleString() : '—'}</span>
-          </div>
-          <div class="detail-item">
-            <span class="detail-item-label">Completed At</span>
-            <span class="detail-item-value">${job.completed_at ? new Date(job.completed_at).toLocaleString() : '—'}</span>
-          </div>
-          <div class="detail-item" style="grid-column:1/-1;">
-            <span class="detail-item-label">Source URL</span>
-            <span class="detail-item-value"><a href="${escapeHtml(job.url)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent-violet);text-decoration:underline;">${escapeHtml(job.url)}</a></span>
-          </div>
-        </div>
+      if (tracks.length > 0) {
+        const tracksSection = document.createElement('div');
+        const tracksHeading = document.createElement('div');
+        tracksHeading.style.fontSize = '0.8rem';
+        tracksHeading.style.fontWeight = '700';
+        tracksHeading.style.marginBottom = '0.4rem';
+        tracksHeading.style.color = 'var(--text-secondary)';
+        tracksHeading.style.textTransform = 'uppercase';
+        tracksHeading.textContent = `Tracks (${tracks.length})`;
 
-        ${errorHtml}
-        ${tracklistHtml}
-      `;
+        const trackList = document.createElement('div');
+        trackList.className = 'modal-tracklist';
+
+        tracks.forEach((t) => {
+          const row = document.createElement('div');
+          row.className = 'modal-track-row';
+
+          const titleSpan = document.createElement('span');
+          titleSpan.textContent = `${t.track_index}. ${t.track_title || ''}`;
+
+          const trackStatusText = t.status || 'pending';
+          const trackBadge = document.createElement('span');
+          trackBadge.className = `status-badge status-${normalizeStatusToken(trackStatusText, 'pending')}`;
+          trackBadge.textContent = trackStatusText;
+
+          row.appendChild(titleSpan);
+          row.appendChild(trackBadge);
+          trackList.appendChild(row);
+        });
+
+        tracksSection.appendChild(tracksHeading);
+        tracksSection.appendChild(trackList);
+        modalNodes.push(tracksSection);
+      }
+
+      elements.modalJobBody.replaceChildren(...modalNodes);
 
       if (elements.modalJobFooter) {
         elements.modalJobFooter.replaceChildren();
-        if (job.file_available && job.download_url) {
+        const safeDownloadUrl = job.file_available ? sanitizeDownloadPath(job.download_url) : null;
+        if (safeDownloadUrl) {
           const dlLink = document.createElement('a');
-          dlLink.href = job.download_url;
+          dlLink.href = safeDownloadUrl;
           dlLink.className = 'btn btn-primary';
           dlLink.setAttribute('download', '');
           dlLink.textContent = 'Download File';
@@ -1750,7 +1987,11 @@
       }
     } catch (err) {
       console.error('Failed to load job details:', err);
-      elements.modalJobBody.innerHTML = '<div style="color:#ef4444;padding:1rem;">Failed to load job details.</div>';
+      const modalErr = document.createElement('div');
+      modalErr.style.color = '#ef4444';
+      modalErr.style.padding = '1rem';
+      modalErr.textContent = 'Failed to load job details.';
+      elements.modalJobBody.replaceChildren(modalErr);
     }
   }
 

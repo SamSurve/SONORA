@@ -1840,3 +1840,264 @@ class TestSonoraApiEndpoints:
         )
         assert res.status_code == 507
         assert res.json()["detail"]["code"] == "STORAGE_LIMIT_EXCEEDED"
+
+    async def test_m38_csp_and_https_gated_hsts_headers(self, monkeypatch) -> None:
+        """Verifies M38 strict CSP policy and HTTPS/trusted-proxy-gated HSTS emission."""
+        import re
+
+        import httpx
+
+        # 1. Plain HTTP omits HSTS but enforces strict CSP
+        http_res = client.get("/")
+        assert http_res.status_code == 200
+        csp = http_res.headers.get("Content-Security-Policy", "")
+        assert "default-src 'self'" in csp
+        assert "script-src 'self'" in csp
+        assert "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com" in csp
+        assert "font-src 'self' https://fonts.gstatic.com" in csp
+        assert "object-src 'none'" in csp
+        assert "base-uri 'self'" in csp
+        assert "form-action 'self'" in csp
+        assert "frame-ancestors 'none'" in csp
+        assert "'unsafe-eval'" not in csp
+
+        directives = {
+            part.strip().split()[0]: part.strip()
+            for part in csp.split(";")
+            if part.strip()
+        }
+        assert "'unsafe-inline'" not in directives["script-src"]
+        assert "Strict-Transport-Security" not in http_res.headers
+
+        # Verify served index.html has no inline executable scripts or inline event handlers
+        html = http_res.text
+        assert not re.search(r"\bon[a-z]+\s*=", html, flags=re.IGNORECASE)
+        inline_scripts = re.findall(
+            r"<script(?![^>]*\bsrc=)(?![^>]*type=[\"']application/ld\+json[\"'])[^>]*>",
+            html,
+            flags=re.IGNORECASE,
+        )
+        assert inline_scripts == []
+
+        # 2. Untrusted peer spoofing X-Forwarded-Proto: https must NOT receive HSTS
+        monkeypatch.setattr(settings, "TRUSTED_PROXIES", [])
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("198.51.100.20", 50000)),
+            base_url="http://testserver",
+        ) as untrusted_proxy_client:
+            spoofed_res = await untrusted_proxy_client.get(
+                "/api/v1/profiles", headers={"X-Forwarded-Proto": "https"}
+            )
+            assert spoofed_res.status_code == 200
+            assert "Strict-Transport-Security" not in spoofed_res.headers
+            assert spoofed_res.headers.get("Content-Security-Policy") == csp
+
+        # 3. Trusted proxy forwarding X-Forwarded-Proto: https DOES receive HSTS
+        monkeypatch.setattr(settings, "TRUSTED_PROXIES", ["10.0.0.0/8"])
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("10.0.0.5", 50000)),
+            base_url="http://testserver",
+        ) as trusted_proxy_client:
+            proxied_https = await trusted_proxy_client.get(
+                "/", headers={"X-Forwarded-Proto": "https"}
+            )
+            assert proxied_https.status_code == 200
+            assert proxied_https.headers.get("Strict-Transport-Security") == (
+                f"max-age={settings.HSTS_MAX_AGE_SECONDS}; includeSubDomains"
+            )
+
+        # 4. Direct HTTPS connection receives HSTS when HSTS_MAX_AGE_SECONDS > 0
+        https_client = TestClient(app, base_url="https://testserver")
+        https_res = https_client.get("/")
+        assert https_res.status_code == 200
+        assert https_res.headers.get("Strict-Transport-Security") == (
+            f"max-age={settings.HSTS_MAX_AGE_SECONDS}; includeSubDomains"
+        )
+
+        # 5. Disabling HSTS_MAX_AGE_SECONDS suppresses HSTS even on HTTPS
+        monkeypatch.setattr(settings, "HSTS_MAX_AGE_SECONDS", 0)
+        disabled_hsts = https_client.get("/")
+        assert "Strict-Transport-Security" not in disabled_hsts.headers
+
+    def test_m38_download_file_range_206_and_416_limits(self, monkeypatch) -> None:
+        """Verifies M38 HTTP Range 206 partial content, Accept-Ranges, and 416 handling."""
+        monkeypatch.setattr(settings, "DOWNLOAD_RATE_LIMIT_PER_MINUTE", 50)
+        local_client = TestClient(app)
+        assert local_client.get("/").status_code == 200
+        session_id = local_client.cookies.get(settings.SESSION_COOKIE_NAME)
+
+        job_id = "m38-range-job"
+        job_dir = settings.COMPLETED_DIR / job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+        media_file = job_dir / "track.mp3"
+        payload = b"0123456789abcdef"  # 16 bytes
+        media_file.write_bytes(payload)
+
+        with get_db_write() as conn:
+            create_job(
+                conn,
+                job_id,
+                "https://example.com/range",
+                "mp3_320",
+                "320",
+                session_id=session_id,
+            )
+            update_job_status(
+                conn,
+                job_id,
+                status="completed",
+                file_path=str(media_file),
+                file_size=len(payload),
+            )
+
+        # Full response includes Accept-Ranges: bytes
+        full_res = local_client.get(f"/api/v1/downloads/{job_id}/file")
+        assert full_res.status_code == 200
+        assert full_res.headers.get("Accept-Ranges") == "bytes"
+        assert full_res.content == payload
+
+        # Bounded, open-ended, suffix, and clamped-end 206 responses
+        cases_206 = [
+            ("bytes=0-3", "bytes 0-3/16", b"0123"),
+            ("bytes=10-", "bytes 10-15/16", b"abcdef"),
+            ("bytes=-4", "bytes 12-15/16", b"cdef"),
+            ("bytes=12-99999", "bytes 12-15/16", b"cdef"),
+        ]
+        for range_hdr, expected_cr, expected_body in cases_206:
+            res = local_client.get(
+                f"/api/v1/downloads/{job_id}/file",
+                headers={"Range": range_hdr},
+            )
+            assert res.status_code == 206
+            assert res.headers.get("Accept-Ranges") == "bytes"
+            assert res.headers.get("Content-Range") == expected_cr
+            assert res.headers.get("Content-Length") == str(len(expected_body))
+            assert res.content == expected_body
+
+        # Out-of-bounds, inverted, multi-range, invalid unit, and malformed ranges return 416
+        for bad_range in (
+            "bytes=16-20",
+            "bytes=999-",
+            "bytes=10-5",
+            "bytes=0-1,4-5",
+            "items=0-3",
+            "bytes=+0-3",
+            "bytes=1_0-1_2",
+            "bytes=-0",
+        ):
+            res_416 = local_client.get(
+                f"/api/v1/downloads/{job_id}/file",
+                headers={"Range": bad_range},
+            )
+            assert res_416.status_code == 416
+            assert res_416.headers.get("Accept-Ranges") == "bytes"
+            assert res_416.headers.get("Content-Range") == "bytes */16"
+            assert res_416.json()["detail"]["code"] == "RANGE_NOT_SATISFIABLE"
+
+        # Zero-byte file returns 416 with bytes */0 on Range request
+        empty_id = "m38-empty-range-job"
+        empty_dir = settings.COMPLETED_DIR / empty_id
+        empty_dir.mkdir(parents=True, exist_ok=True)
+        empty_file = empty_dir / "empty.mp3"
+        empty_file.write_bytes(b"")
+        with get_db_write() as conn:
+            create_job(
+                conn,
+                empty_id,
+                "https://example.com/empty",
+                "mp3_320",
+                "320",
+                session_id=session_id,
+            )
+            update_job_status(
+                conn,
+                empty_id,
+                status="completed",
+                file_path=str(empty_file),
+                file_size=0,
+            )
+
+        empty_416 = local_client.get(
+            f"/api/v1/downloads/{empty_id}/file",
+            headers={"Range": "bytes=0-0"},
+        )
+        assert empty_416.status_code == 416
+        assert empty_416.headers.get("Accept-Ranges") == "bytes"
+        assert empty_416.headers.get("Content-Range") == "bytes */0"
+
+    def test_m38_frontend_dom_safety_no_innerhtml_and_xss_payload_rendering(self) -> None:
+        """Verifies M38 eliminates innerHTML sinks, sanitizes URLs, and handles XSS payloads."""
+        from app.db.repository import add_track_to_job
+
+        js_res = client.get("/static/js/app.js")
+        assert js_res.status_code == 200
+        js = js_res.text
+
+        # Zero unsafe DOM HTML-injection or dynamic-eval sinks
+        for forbidden_sink in (
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "eval(",
+            "new Function(",
+        ):
+            assert forbidden_sink not in js
+
+        # Safe DOM node APIs and URL/token sanitizers are present and wired
+        assert "function sanitizeExternalUrl(" in js
+        assert "parsed.protocol === 'http:' || parsed.protocol === 'https:'" in js
+        assert "function sanitizeDownloadPath(" in js
+        assert "!trimmed.startsWith('/api/')" in js
+        assert "trimmed.startsWith('//')" in js
+        assert "parsed.origin !== sentinelOrigin" in js
+        assert "function normalizeStatusToken(" in js
+        assert "elements.libraryTbody.replaceChildren()" in js
+        assert "elements.modalJobBody.replaceChildren(" in js
+        assert "elements.playlistList.replaceChildren()" in js
+        assert "const safeSourceUrl = sanitizeExternalUrl(job.url);" in js
+        assert "sanitizeDownloadPath(job.download_url)" in js
+
+        # Verify API stores and returns XSS payloads in job/track fields safely as JSON
+        local_client = TestClient(app)
+        assert local_client.get("/").status_code == 200
+        session_id = local_client.cookies.get(settings.SESSION_COOKIE_NAME)
+
+        xss_title = '<img src=x onerror=alert("xss")>'
+        xss_track = '<script>alert(1)</script> Track'
+        xss_err = '<svg onload=alert(2)> failed'
+        xss_url = "javascript:alert(3)"
+        xss_job_id = "m38-xss-payload-job"
+
+        with get_db_write() as conn:
+            create_job(
+                conn,
+                xss_job_id,
+                xss_url,
+                "mp3_320",
+                "320",
+                title=xss_title,
+                session_id=session_id,
+            )
+            update_job_status(
+                conn,
+                xss_job_id,
+                status="failed",
+                error_message=xss_err,
+            )
+            add_track_to_job(conn, xss_job_id, 1, xss_track, duration=42)
+
+        list_res = local_client.get("/api/v1/jobs")
+        assert list_res.status_code == 200
+        assert "application/json" in list_res.headers.get("content-type", "")
+        listed = [item for item in list_res.json()["data"]["items"] if item["id"] == xss_job_id]
+        assert len(listed) == 1
+        assert listed[0]["title"] == xss_title
+        assert listed[0]["url"] == xss_url
+
+        detail_res = local_client.get(f"/api/v1/jobs/{xss_job_id}")
+        assert detail_res.status_code == 200
+        detail = detail_res.json()["data"]
+        assert detail["title"] == xss_title
+        assert detail["error_message"] == xss_err
+        assert detail["tracks"][0]["track_title"] == xss_track
