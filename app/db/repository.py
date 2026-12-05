@@ -8,6 +8,9 @@ import sqlite3
 from datetime import UTC, datetime
 from typing import Any
 
+from app.core.constants import classify_media_type
+from app.core.security import escape_like_pattern
+
 ACTIVE_JOB_STATUSES: tuple[str, ...] = (
     "queued",
     "fetching_metadata",
@@ -90,6 +93,21 @@ def init_db(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE jobs ADD COLUMN duration_seconds INTEGER;")
     if "media_type" not in job_columns:
         conn.execute("ALTER TABLE jobs ADD COLUMN media_type TEXT;")
+        conn.execute(
+            """
+            UPDATE jobs
+            SET media_type = CASE
+                WHEN is_playlist = 1 OR LOWER(COALESCE(file_path, '')) LIKE '%.zip' THEN 'archive'
+                WHEN LOWER(COALESCE(profile, '')) = 'raw_video'
+                  OR LOWER(COALESCE(format, '')) IN ('mp4', 'mkv', 'webm')
+                  OR LOWER(COALESCE(file_path, '')) LIKE '%.mp4'
+                  OR LOWER(COALESCE(file_path, '')) LIKE '%.mkv'
+                  OR LOWER(COALESCE(file_path, '')) LIKE '%.webm' THEN 'video'
+                ELSE 'audio'
+            END
+            WHERE media_type IS NULL;
+            """
+        )
 
     # Check for missing columns on tracks in existing databases and migrate idempotently
     track_cursor = conn.execute("PRAGMA table_info(tracks);")
@@ -131,6 +149,17 @@ def create_job(
     now = datetime.now(UTC).isoformat()
     expires_str = expires_at.isoformat() if expires_at else None
     playlist_int = 1 if is_playlist else 0
+    resolved_artist = artist.strip() or None if isinstance(artist, str) else artist
+    resolved_album = album.strip() or None if isinstance(album, str) else album
+    resolved_media_type = (
+        media_type.strip().lower()
+        if isinstance(media_type, str) and media_type.strip()
+        else classify_media_type(
+            target_format=target_format,
+            profile=profile,
+            is_playlist=is_playlist,
+        )
+    )
 
     query = """
     INSERT INTO jobs (
@@ -151,10 +180,10 @@ def create_job(
             profile,
             playlist_int,
             session_id,
-            artist,
-            album,
+            resolved_artist,
+            resolved_album,
             duration_seconds,
-            media_type,
+            resolved_media_type,
             now,
             expires_str,
         ),
@@ -193,6 +222,7 @@ def update_job_status(
     album: str | None = None,
     duration_seconds: int | None = None,
     media_type: str | None = None,
+    title: str | None = None,
 ) -> bool:
     """Updates job progress and status attributes."""
     fields = ["status = ?"]
@@ -216,6 +246,9 @@ def update_job_status(
     if error_message is not None:
         fields.append("error_message = ?")
         params.append(error_message)
+    if title is not None:
+        fields.append("title = ?")
+        params.append(title)
     if artist is not None:
         fields.append("artist = ?")
         params.append(artist)
@@ -227,7 +260,7 @@ def update_job_status(
         params.append(duration_seconds)
     if media_type is not None:
         fields.append("media_type = ?")
-        params.append(media_type)
+        params.append(media_type.strip().lower() if isinstance(media_type, str) else media_type)
 
     if status == "completed":
         fields.append("completed_at = ?")
@@ -338,12 +371,11 @@ def list_jobs_paginated(
     media_type: str | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Lists jobs with pagination, status/profile/media_type filtering, search, and session."""
-    status_val = status if status else None
-    profile_val = profile if profile else None
-    media_type_val = media_type if media_type else None
-    query_pattern = (
-        f"%{search_query.strip()}%" if search_query and search_query.strip() else None
-    )
+    status_val = status.strip() if status and status.strip() else None
+    profile_val = profile.strip() if profile and profile.strip() else None
+    media_type_val = media_type.strip().lower() if media_type and media_type.strip() else None
+    cleaned_search = search_query.strip() if search_query and search_query.strip() else ""
+    query_pattern = f"%{escape_like_pattern(cleaned_search)}%" if cleaned_search else None
 
     filter_params: tuple[Any, ...] = (
         session_id,
@@ -358,6 +390,8 @@ def list_jobs_paginated(
         query_pattern,
         query_pattern,
         query_pattern,
+        query_pattern,
+        query_pattern,
     )
 
     # Static parameterized SQL predicates (no dynamic SQL fragment formatting)
@@ -367,7 +401,14 @@ def list_jobs_paginated(
       AND (? IS NULL OR j.status = ?)
       AND (? IS NULL OR j.profile = ?)
       AND (? IS NULL OR j.media_type = ?)
-      AND (? IS NULL OR j.title LIKE ? OR j.url LIKE ? OR j.id LIKE ?)
+      AND (
+          ? IS NULL
+          OR j.title LIKE ? ESCAPE '\\'
+          OR j.url LIKE ? ESCAPE '\\'
+          OR j.id LIKE ? ESCAPE '\\'
+          OR j.artist LIKE ? ESCAPE '\\'
+          OR j.album LIKE ? ESCAPE '\\'
+      )
     """
     count_cursor = conn.execute(count_sql, filter_params)
     total_count = count_cursor.fetchone()[0]
@@ -403,7 +444,14 @@ def list_jobs_paginated(
       AND (? IS NULL OR j.status = ?)
       AND (? IS NULL OR j.profile = ?)
       AND (? IS NULL OR j.media_type = ?)
-      AND (? IS NULL OR j.title LIKE ? OR j.url LIKE ? OR j.id LIKE ?)
+      AND (
+          ? IS NULL
+          OR j.title LIKE ? ESCAPE '\\'
+          OR j.url LIKE ? ESCAPE '\\'
+          OR j.id LIKE ? ESCAPE '\\'
+          OR j.artist LIKE ? ESCAPE '\\'
+          OR j.album LIKE ? ESCAPE '\\'
+      )
     GROUP BY j.id
     ORDER BY j.created_at DESC
     LIMIT ? OFFSET ?

@@ -28,6 +28,7 @@ from app.core.constants import (
     AudioFormat,
     DownloadProfile,
     JobStatus,
+    classify_media_type,
     parse_and_validate_audio_target,
 )
 from app.core.security import (
@@ -69,9 +70,45 @@ from app.engine.ytdlp_engine import (
 from app.models.metadata import (
     MetadataOverride,
     save_artwork_to_isolated_temp,
+    strip_control_characters,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_non_negative_int(value: Any) -> int | None:
+    """Converts a numeric duration value into a non-negative integer, or returns None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int | float) and value >= 0:
+        return int(value)
+    return None
+
+
+def _extract_track_durations(
+    info: dict[str, Any], selected_indices: list[int] | None = None
+) -> dict[int, int]:
+    """Maps playlist track indices to non-negative durations from yt-dlp info entries."""
+    durations: dict[int, int] = {}
+    entries = info.get("entries")
+    if not isinstance(entries, list):
+        return durations
+
+    for pos, entry in enumerate(entries, start=1):
+        if not isinstance(entry, dict):
+            continue
+        dur = _parse_non_negative_int(entry.get("duration"))
+        if dur is None:
+            continue
+        raw_idx = entry.get("playlist_index")
+        if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and raw_idx > 0:
+            t_idx = raw_idx
+        elif selected_indices and len(entries) == len(selected_indices):
+            t_idx = selected_indices[pos - 1]
+        else:
+            t_idx = pos
+        durations[t_idx] = dur
+    return durations
 
 
 class StorageLimitExceededException(Exception):
@@ -603,6 +640,9 @@ class JobManager:
         session_id: str | None = None,
         request_id: str | None = None,
         check_rate_limit: bool = True,
+        artist: str | None = None,
+        album: str | None = None,
+        duration_seconds: int | None = None,
     ) -> str:
         """Submits a new download job for execution.
 
@@ -657,11 +697,28 @@ class JobManager:
 
         expires_at = datetime.now(UTC) + timedelta(minutes=settings.JOB_TTL_MINUTES)
 
-        # Determine job title
+        # Determine initial job metadata
+        clean_explicit_title = strip_control_characters(title)
         initial_title = (
             metadata_overrides.title
             if metadata_overrides and metadata_overrides.title
-            else (title or "Preparing download...")
+            else (clean_explicit_title or "Preparing download...")
+        )
+        initial_artist = (
+            metadata_overrides.artist
+            if metadata_overrides and metadata_overrides.artist
+            else strip_control_characters(artist)
+        )
+        initial_album = (
+            metadata_overrides.album
+            if metadata_overrides and metadata_overrides.album
+            else strip_control_characters(album)
+        )
+        initial_duration = _parse_non_negative_int(duration_seconds)
+        initial_media_type = classify_media_type(
+            target_format=format_str,
+            profile=resolved_profile_str,
+            is_playlist=is_playlist,
         )
 
         # Step 3: Persist Initial State in SQLite with session_id
@@ -677,6 +734,10 @@ class JobManager:
                 title=initial_title,
                 expires_at=expires_at,
                 session_id=session_id,
+                artist=initial_artist,
+                album=initial_album,
+                duration_seconds=initial_duration,
+                media_type=initial_media_type,
             )
 
         # Save any provided custom artwork into isolated scratchpad
@@ -726,6 +787,10 @@ class JobManager:
             track_overrides=track_overrides,
             global_art_path=global_art_path,
             track_art_paths=track_art_paths,
+            explicit_title=clean_explicit_title,
+            initial_artist=initial_artist,
+            initial_album=initial_album,
+            initial_duration=initial_duration,
         )
         context.future = future
 
@@ -836,6 +901,10 @@ class JobManager:
         track_overrides: dict[int, MetadataOverride] | None = None,
         global_art_path: Path | None = None,
         track_art_paths: dict[int, Path] | None = None,
+        explicit_title: str | None = None,
+        initial_artist: str | None = None,
+        initial_album: str | None = None,
+        initial_duration: int | None = None,
     ) -> None:
         """Worker wrapper implementing bounded retries with exponential backoff."""
         max_retries = 3
@@ -870,6 +939,10 @@ class JobManager:
                         track_overrides=track_overrides,
                         global_art_path=global_art_path,
                         track_art_paths=track_art_paths,
+                        explicit_title=explicit_title,
+                        initial_artist=initial_artist,
+                        initial_album=initial_album,
+                        initial_duration=initial_duration,
                     )
                     # Succeeded
                     return
@@ -964,6 +1037,10 @@ class JobManager:
         track_overrides: dict[int, MetadataOverride] | None = None,
         global_art_path: Path | None = None,
         track_art_paths: dict[int, Path] | None = None,
+        explicit_title: str | None = None,
+        initial_artist: str | None = None,
+        initial_album: str | None = None,
+        initial_duration: int | None = None,
     ) -> None:
         """Executes the full media lifecycle: download -> tag -> package -> complete."""
         temp_dir = get_job_temp_dir(job_id)
@@ -1103,8 +1180,20 @@ class JobManager:
 
         # Process each media file, tag, and move to completed directory
         final_files: list[Path] = []
-        album_name = info.get("title") or "Unknown Album"
-        uploader = info.get("uploader") or info.get("channel") or "Unknown Artist"
+        scraped_title = (
+            strip_control_characters(str(info.get("title"))) if info.get("title") else None
+        )
+        raw_artist = info.get("artist") or info.get("uploader") or info.get("channel")
+        scraped_artist = strip_control_characters(str(raw_artist)) if raw_artist else None
+        scraped_album = (
+            strip_control_characters(str(info.get("album"))) if info.get("album") else None
+        )
+        album_name = scraped_album or scraped_title or "Unknown Album"
+        uploader = initial_artist or scraped_artist or "Unknown Artist"
+        track_durations = _extract_track_durations(info, selected_indices)
+        completed_track_durations: list[int] = []
+        last_track_artist: str | None = None
+        last_track_user_album: str | None = None
         scraped_year = info.get("release_year")
         if scraped_year is None and info.get("upload_date"):
             date_str = str(info.get("upload_date"))
@@ -1151,6 +1240,8 @@ class JobManager:
                 user_album = track_override.album
             elif metadata_overrides and metadata_overrides.album:
                 user_album = metadata_overrides.album
+            elif initial_album:
+                user_album = initial_album
 
             user_year: int | None = None
             if track_override and track_override.year is not None:
@@ -1186,6 +1277,8 @@ class JobManager:
             final_artist = user_artist or uploader or "Unknown Artist"
             final_album = user_album or (album_name if is_playlist else final_title)
             final_year = user_year if user_year is not None else scraped_year
+            last_track_artist = final_artist
+            last_track_user_album = user_album
 
             # Structure clean, safe destination filename
             safe_dest_name = format_track_filename(
@@ -1208,6 +1301,12 @@ class JobManager:
                 year=final_year,
             )
 
+            track_duration = track_durations.get(track_num)
+            if track_duration is None:
+                track_duration = track_durations.get(idx, 0)
+            if track_duration > 0:
+                completed_track_durations.append(track_duration)
+
             # Register track in DB
             if is_playlist:
                 with get_db_write() as conn:
@@ -1216,6 +1315,7 @@ class JobManager:
                         job_id=job_id,
                         track_index=track_num,
                         track_title=final_title,
+                        duration=track_duration,
                     )
                     update_track_status(
                         conn, job_id=job_id, track_index=track_num, status="completed"
@@ -1231,9 +1331,9 @@ class JobManager:
             playlist_album = (
                 metadata_overrides.album
                 if metadata_overrides and metadata_overrides.album
-                else album_name
+                else (initial_album or album_name)
             )
-            zip_title = playlist_album if is_playlist else (info.get("title") or "download")
+            zip_title = playlist_album if is_playlist else (scraped_title or "download")
             zip_path, zip_size = create_playlist_zip(
                 job_id=job_id,
                 job_completed_dir=completed_dir,
@@ -1253,12 +1353,44 @@ class JobManager:
         if context.cancel_event.is_set():
             raise DownloadCancelledException("Cancelled before completion.")
 
-        # Step 5: Mark Job Completed in SQLite
+        # Step 5: Mark Job Completed in SQLite with rich metadata
+        profile_str = profile.value if isinstance(profile, DownloadProfile) else profile
+        final_media_type = classify_media_type(
+            target_format=target_format,
+            profile=profile_str,
+            is_playlist=is_playlist,
+            file_path=str(final_delivery_path),
+        )
         media_title = (
             metadata_overrides.title
-            if (metadata_overrides and metadata_overrides.title and not is_playlist)
-            else (info.get("title") or final_delivery_path.stem)
+            if (metadata_overrides and metadata_overrides.title)
+            else (explicit_title or scraped_title or final_delivery_path.stem)
         )
+        if is_playlist or len(final_files) > 1:
+            final_job_artist = (
+                metadata_overrides.artist
+                if metadata_overrides and metadata_overrides.artist
+                else (initial_artist or scraped_artist or "Unknown Artist")
+            )
+            final_job_album = (
+                metadata_overrides.album
+                if metadata_overrides and metadata_overrides.album
+                else (initial_album or scraped_album or scraped_title or "Unknown Album")
+            )
+        else:
+            final_job_artist = last_track_artist or uploader
+            final_job_album = last_track_user_album or scraped_album
+
+        top_duration = _parse_non_negative_int(info.get("duration"))
+        if top_duration is not None and (top_duration > 0 or not is_playlist):
+            final_duration_seconds: int | None = top_duration
+        elif completed_track_durations:
+            final_duration_seconds = sum(completed_track_durations)
+        elif track_durations:
+            final_duration_seconds = sum(track_durations.values())
+        else:
+            final_duration_seconds = initial_duration
+
         with get_db_write() as conn:
             update_job_status(
                 conn=conn,
@@ -1269,6 +1401,11 @@ class JobManager:
                 eta=0,
                 file_path=str(final_delivery_path),
                 file_size=total_size,
+                title=media_title,
+                artist=final_job_artist,
+                album=final_job_album,
+                duration_seconds=final_duration_seconds,
+                media_type=final_media_type,
             )
 
         context.emit(

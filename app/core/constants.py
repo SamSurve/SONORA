@@ -5,6 +5,7 @@ and explicit acoustic semantics.
 """
 
 from enum import Enum
+from pathlib import Path
 from typing import Any, NamedTuple
 
 # Shared canonical media file extensions imported across packager and job pipeline (M19)
@@ -22,6 +23,8 @@ MEDIA_EXTENSIONS: frozenset[str] = frozenset(
         ".webm",
     }
 )
+
+VIDEO_EXTENSIONS: frozenset[str] = frozenset({".mp4", ".mkv", ".webm"})
 
 SUPPORTED_LOSSY_BITRATES: tuple[str, ...] = ("128", "192", "256", "320")
 SUPPORTED_VIDEO_HEIGHTS: tuple[int, ...] = (360, 480, 720, 1080, 1440, 2160)
@@ -41,6 +44,55 @@ class MediaType(str, Enum):
     AUDIO = "audio"
     VIDEO = "video"
     ARCHIVE = "archive"
+
+
+def normalize_media_type(value: str | None) -> str | None:
+    """Validates and normalizes an optional media_type filter string (M36)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        allowed = ", ".join(m.value for m in MediaType)
+        raise ValueError(f"Unsupported media_type '{value}'. Allowed: {allowed}.")
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return None
+    try:
+        return MediaType(cleaned).value
+    except ValueError as exc:
+        allowed = ", ".join(m.value for m in MediaType)
+        raise ValueError(f"Unsupported media_type '{value}'. Allowed: {allowed}.") from exc
+
+
+def classify_media_type(
+    target_format: str | None = None,
+    profile: str | None = None,
+    is_playlist: bool = False,
+    file_path: str | None = None,
+) -> str:
+    """Classifies a download job into canonical MediaType ('audio', 'video', or 'archive') (M36)."""
+    if file_path and isinstance(file_path, str) and file_path.strip():
+        suffix = Path(file_path.strip()).suffix.lower()
+        if suffix == ".zip":
+            return MediaType.ARCHIVE.value
+        if suffix in VIDEO_EXTENSIONS:
+            return MediaType.VIDEO.value
+        if suffix in MEDIA_EXTENSIONS:
+            return MediaType.AUDIO.value
+
+    if is_playlist:
+        return MediaType.ARCHIVE.value
+
+    prof_norm = profile.strip().lower() if isinstance(profile, str) else ""
+    fmt_norm = target_format.strip().lower() if isinstance(target_format, str) else ""
+    video_formats = {c.value for c in VideoContainer}
+    if (
+        prof_norm == DownloadProfile.RAW_VIDEO.value
+        or fmt_norm in video_formats
+        or any(fmt_norm.startswith(f"{vc}_") for vc in video_formats)
+    ):
+        return MediaType.VIDEO.value
+
+    return MediaType.AUDIO.value
 
 
 class TrackStatus(str, Enum):

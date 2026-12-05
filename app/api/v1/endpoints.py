@@ -23,6 +23,8 @@ from app.core.constants import (
     DownloadProfile,
     ErrorCode,
     JobStatus,
+    classify_media_type,
+    normalize_media_type,
 )
 from app.core.security import (
     InvalidURLException,
@@ -34,7 +36,7 @@ from app.core.session import get_or_create_session_id
 from app.db.database import get_db_read
 from app.db.repository import get_job, get_tracks_for_job, list_jobs_paginated
 from app.engine.ytdlp_engine import ProgressEvent
-from app.models.metadata import MetadataOverride
+from app.models.metadata import MetadataOverride, strip_control_characters
 from app.services.job_manager import (
     InvalidFormatException,
     JobConflictException,
@@ -84,6 +86,15 @@ class JobSubmitRequest(BaseModel):
         default=None, description="Selected playlist track indices"
     )
     title: str | None = Field(default=None, description="Optional custom title override")
+    artist: str | None = Field(
+        default=None, max_length=500, description="Optional artist metadata"
+    )
+    album: str | None = Field(
+        default=None, max_length=500, description="Optional album metadata"
+    )
+    duration_seconds: int | None = Field(
+        default=None, ge=0, description="Optional media duration in seconds"
+    )
     metadata_overrides: MetadataOverride | None = Field(
         default=None,
         description="Custom metadata and artwork overrides for media item",
@@ -92,6 +103,15 @@ class JobSubmitRequest(BaseModel):
         default=None,
         description="Optional per-track metadata overrides for playlist items",
     )
+
+    @field_validator("artist", "album", mode="before")
+    @classmethod
+    def sanitize_optional_metadata(cls, v: Any) -> str | None:
+        if v is None:
+            return None
+        if isinstance(v, str):
+            return strip_control_characters(v)
+        return strip_control_characters(str(v))
 
     @field_validator("track_overrides", mode="before")
     @classmethod
@@ -171,9 +191,36 @@ def _format_job_response(job: dict[str, Any]) -> dict[str, Any]:
     res.pop("file_path", None)
     res["file_available"] = file_available
     res["download_url"] = f"/api/v1/downloads/{job['id']}/file" if file_available else None
+    res.setdefault("artist", None)
+    res.setdefault("album", None)
+    res.setdefault("duration_seconds", None)
+    raw_media_type = res.get("media_type")
+    if isinstance(raw_media_type, str) and raw_media_type.strip():
+        res["media_type"] = raw_media_type.strip().lower()
+    else:
+        res["media_type"] = classify_media_type(
+            target_format=res.get("format"),
+            profile=res.get("profile"),
+            is_playlist=bool(res.get("is_playlist")),
+            file_path=file_path_str,
+        )
     if res.get("error_message"):
         res["error_message"] = _sanitize_error_message(res["error_message"])
     return res
+
+
+def _validate_media_type_filter(media_type: str | None) -> str | None:
+    """Validates and normalizes optional media_type query filter for GET /jobs."""
+    try:
+        return normalize_media_type(media_type)
+    except ValueError as err:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": ErrorCode.INVALID_FORMAT.value,
+                "message": str(err),
+            },
+        ) from err
 
 
 def _rate_limit_headers(status_info: RateLimitStatus) -> dict[str, str]:
@@ -324,6 +371,9 @@ async def create_download_job(
             session_id=session_id,
             request_id=request_id,
             check_rate_limit=False,
+            artist=payload.artist,
+            album=payload.album,
+            duration_seconds=payload.duration_seconds,
         )
         return {
             "status": "success",
@@ -398,10 +448,12 @@ async def list_download_jobs(
     page_size: int = 20,
     status: str | None = None,
     profile: str | None = None,
+    media_type: str | None = None,
     q: str | None = None,
 ) -> dict[str, Any]:
     """Returns a paginated list of download jobs scoped strictly to the calling session."""
     session_id, _ = get_or_create_session_id(request)
+    validated_media_type = _validate_media_type_filter(media_type)
     if page < 1:
         page = 1
     if page_size < 1:
@@ -420,6 +472,7 @@ async def list_download_jobs(
             profile=profile,
             search_query=q,
             session_id=session_id,
+            media_type=validated_media_type,
         )
 
     formatted_items = [_format_job_response(item) for item in items]
@@ -521,6 +574,9 @@ async def retry_job_execution(
             session_id=session_id,
             request_id=request_id,
             check_rate_limit=False,
+            artist=job.get("artist"),
+            album=job.get("album"),
+            duration_seconds=job.get("duration_seconds"),
         )
         return {
             "status": "success",

@@ -1255,3 +1255,442 @@ class TestSonoraApiEndpoints:
         monkeypatch.setattr(Path, "is_symlink", fake_is_symlink)
         assert cleanup_job_temp_dir("symlink_job") is False
         assert (symlink_target / "keep.part").exists()
+
+    def test_m36_api_media_type_filtering_and_validation(self) -> None:
+        """Verifies M36 media_type filtering, validation, and session isolation."""
+        owner_client = TestClient(app)
+        other_client = TestClient(app)
+        assert owner_client.get("/").status_code == 200
+        assert other_client.get("/").status_code == 200
+        owner_session = owner_client.cookies.get(settings.SESSION_COOKIE_NAME)
+        other_session = other_client.cookies.get(settings.SESSION_COOKIE_NAME)
+
+        with get_db_write() as conn:
+            create_job(
+                conn,
+                "m36_aud_1",
+                "https://example.com/aud",
+                "mp3_320",
+                "320",
+                title="Audio Song",
+                artist="Audio Artist",
+                album="Audio Album",
+                duration_seconds=185,
+                session_id=owner_session,
+            )
+            create_job(
+                conn,
+                "m36_vid_1",
+                "https://example.com/vid",
+                "mp4",
+                "best",
+                profile="raw_video",
+                title="Video Clip",
+                artist="Video Channel",
+                duration_seconds=320,
+                session_id=owner_session,
+            )
+            create_job(
+                conn,
+                "m36_arc_1",
+                "https://example.com/arc",
+                "flac",
+                "lossless",
+                profile="audiophile",
+                is_playlist=True,
+                title="Archive Pack",
+                artist="Playlist Curator",
+                album="Archive Pack",
+                duration_seconds=640,
+                session_id=owner_session,
+            )
+            # Other session audio job must never appear in owner queries
+            create_job(
+                conn,
+                "m36_other_aud",
+                "https://example.com/other",
+                "mp3_320",
+                "320",
+                title="Other User Audio",
+                session_id=other_session,
+            )
+
+        # 1. Filter by audio (case-insensitive)
+        aud_res = owner_client.get("/api/v1/jobs?media_type=AUDIO")
+        assert aud_res.status_code == 200
+        aud_items = aud_res.json()["data"]["items"]
+        assert [i["id"] for i in aud_items] == ["m36_aud_1"]
+        assert aud_items[0]["media_type"] == "audio"
+        assert aud_items[0]["artist"] == "Audio Artist"
+        assert aud_items[0]["album"] == "Audio Album"
+        assert aud_items[0]["duration_seconds"] == 185
+
+        # 2. Filter by video
+        vid_res = owner_client.get("/api/v1/jobs?media_type=video")
+        assert vid_res.status_code == 200
+        vid_items = vid_res.json()["data"]["items"]
+        assert [i["id"] for i in vid_items] == ["m36_vid_1"]
+        assert vid_items[0]["media_type"] == "video"
+
+        # 3. Filter by archive
+        arc_res = owner_client.get("/api/v1/jobs?media_type=archive")
+        assert arc_res.status_code == 200
+        arc_items = arc_res.json()["data"]["items"]
+        assert [i["id"] for i in arc_items] == ["m36_arc_1"]
+        assert arc_items[0]["media_type"] == "archive"
+
+        # 4. Empty media_type returns all owner jobs
+        all_res = owner_client.get("/api/v1/jobs?media_type=")
+        assert all_res.status_code == 200
+        assert {i["id"] for i in all_res.json()["data"]["items"]} == {
+            "m36_aud_1",
+            "m36_vid_1",
+            "m36_arc_1",
+        }
+
+        # 5. Invalid media_type rejected with HTTP 400 INVALID_FORMAT
+        bad_res = owner_client.get("/api/v1/jobs?media_type=bogus")
+        assert bad_res.status_code == 400
+        assert bad_res.json()["detail"]["code"] == "INVALID_FORMAT"
+
+        sqli_res = owner_client.get("/api/v1/jobs?media_type=' OR 1=1--")
+        assert sqli_res.status_code == 400
+        assert sqli_res.json()["detail"]["code"] == "INVALID_FORMAT"
+
+    def test_m36_api_like_escaping_and_legacy_fallback_metadata(self) -> None:
+        """Verifies M36: API search escapes LIKE wildcards and formats legacy NULL media_type."""
+        from urllib.parse import quote
+
+        local_client = TestClient(app)
+        assert local_client.get("/").status_code == 200
+        session_id = local_client.cookies.get(settings.SESSION_COOKIE_NAME)
+
+        with get_db_write() as conn:
+            create_job(
+                conn,
+                "m36-wild-hit",
+                "https://example.com/hit",
+                "mp3_320",
+                "320",
+                title="50%_Live\\Session",
+                artist="Real_Band",
+                album="Tour%2026",
+                session_id=session_id,
+            )
+            create_job(
+                conn,
+                "m36-wild-miss",
+                "https://example.com/miss",
+                "mp3_320",
+                "320",
+                title="500XLiveXSession",
+                artist="RealXBand",
+                album="TourX2026",
+                session_id=session_id,
+            )
+            # Simulate a legacy row where media_type was NULL
+            conn.execute(
+                """
+                INSERT INTO jobs (
+                    id, url, title, format, quality, profile,
+                    is_playlist, status, session_id, media_type
+                )
+                VALUES (
+                    'm36-legacy-null-mt', 'https://example.com/leg', 'Legacy Video Row',
+                    'mp4', 'best', 'raw_video', 0, 'completed', ?, NULL
+                )
+                """,
+                (session_id,),
+            )
+
+        for term in ("50%", "Real_Band", "Tour%2026", "Live\\Session", "%", "_"):
+            res = local_client.get(f"/api/v1/jobs?q={quote(term, safe='')}")
+            assert res.status_code == 200
+            ids = [item["id"] for item in res.json()["data"]["items"]]
+            assert ids == ["m36-wild-hit"], f"Unexpected results for search term {term!r}: {ids}"
+
+        # Legacy row with NULL media_type still gets inferred media_type in detail & list responses
+        detail_res = local_client.get("/api/v1/jobs/m36-legacy-null-mt")
+        assert detail_res.status_code == 200
+        detail_data = detail_res.json()["data"]
+        assert detail_data["media_type"] == "video"
+        assert "artist" in detail_data
+        assert "album" in detail_data
+        assert "duration_seconds" in detail_data
+
+    def test_m36_metadata_populated_across_submission_completion_and_retry(
+        self, monkeypatch, mock_public_dns
+    ) -> None:
+        """Verifies M36: audio, video, and playlist jobs populate rich metadata in DB and API."""
+        # 1. Submission with metadata_overrides and retry preserves metadata immediately
+        monkeypatch.setattr(job_manager._executor, "submit", MagicMock())
+        local_client = TestClient(app)
+        assert local_client.get("/").status_code == 200
+
+        submit_res = local_client.post(
+            "/api/v1/jobs",
+            json={
+                "url": "https://www.youtube.com/watch?v=m36sub1",
+                "profile": "audiophile",
+                "format": "flac",
+                "duration_seconds": 245,
+                "metadata_overrides": {
+                    "title": "Overridden Sonata",
+                    "artist": "Override Artist",
+                    "album": "Override Album",
+                },
+            },
+        )
+        assert submit_res.status_code == 201
+        job_id = submit_res.json()["data"]["job_id"]
+
+        detail = local_client.get(f"/api/v1/jobs/{job_id}").json()["data"]
+        assert detail["title"] == "Overridden Sonata"
+        assert detail["artist"] == "Override Artist"
+        assert detail["album"] == "Override Album"
+        assert detail["duration_seconds"] == 245
+        assert detail["media_type"] == "audio"
+
+        # Mark failed so we can test retry preservation
+        with get_db_write() as conn:
+            update_job_status(conn, job_id, status="failed")
+
+        retry_res = local_client.post(f"/api/v1/jobs/{job_id}/retry")
+        assert retry_res.status_code == 200
+        retry_id = retry_res.json()["data"]["id"]
+        retry_detail = local_client.get(f"/api/v1/jobs/{retry_id}").json()["data"]
+        assert retry_detail["artist"] == "Override Artist"
+        assert retry_detail["album"] == "Override Album"
+        assert retry_detail["duration_seconds"] == 245
+        assert retry_detail["media_type"] == "audio"
+
+        # 2. Pipeline execution populates scraped artist, album, duration, media_type & tracks
+        from concurrent.futures import ThreadPoolExecutor
+
+        from app.services.job_manager import JobManager
+
+        local_session = local_client.cookies.get(settings.SESSION_COOKIE_NAME)
+        local_mgr = JobManager(max_workers=1)
+        try:
+            def fake_exec(job_id, url, temp_dir, **kwargs):
+                if "playlist" in url:
+                    (temp_dir / "001 - First.mp3").write_bytes(b"a")
+                    (temp_dir / "002 - Second.mp3").write_bytes(b"b")
+                    return {
+                        "title": "Scraped Playlist",
+                        "uploader": "Playlist Channel",
+                        "entries": [
+                            {"playlist_index": 1, "title": "First", "duration": 120},
+                            {"playlist_index": 2, "title": "Second", "duration": 150},
+                        ],
+                    }
+                if "video" in url:
+                    (temp_dir / "Clip.mp4").write_bytes(b"video")
+                    return {
+                        "title": "Scraped Video",
+                        "uploader": "Video Studio",
+                        "duration": 98,
+                    }
+                (temp_dir / "Single.mp3").write_bytes(b"audio")
+                return {
+                    "title": "Scraped Single",
+                    "artist": "Solo Artist",
+                    "uploader": "Solo Topic",
+                    "album": "Solo LP",
+                    "duration": 212,
+                }
+
+            monkeypatch.setattr("app.services.job_manager.execute_download", fake_exec)
+
+            jid_audio = local_mgr.submit_job(
+                url="https://www.youtube.com/watch?v=single_m36",
+                session_id=local_session,
+            )
+            jid_video = local_mgr.submit_job(
+                url="https://www.youtube.com/watch?v=video_m36",
+                profile="raw_video",
+                session_id=local_session,
+            )
+            jid_pl = local_mgr.submit_job(
+                url="https://www.youtube.com/playlist?list=PL_m36",
+                is_playlist=True,
+                selected_indices=[1, 2],
+                session_id=local_session,
+            )
+            assert isinstance(local_mgr._executor, ThreadPoolExecutor)
+            for jid in (jid_audio, jid_video, jid_pl):
+                ctx = local_mgr.get_active_context(jid)
+                if ctx and ctx.future:
+                    ctx.future.result(timeout=5)
+
+            aud_api = local_client.get(f"/api/v1/jobs/{jid_audio}").json()["data"]
+            assert aud_api["title"] == "Scraped Single"
+            assert aud_api["artist"] == "Solo Artist"
+            assert aud_api["album"] == "Solo LP"
+            assert aud_api["duration_seconds"] == 212
+            assert aud_api["media_type"] == "audio"
+
+            vid_list = local_client.get("/api/v1/jobs?media_type=video").json()["data"]["items"]
+            assert [item["id"] for item in vid_list] == [jid_video]
+            assert vid_list[0]["title"] == "Scraped Video"
+            assert vid_list[0]["artist"] == "Video Studio"
+            assert vid_list[0]["duration_seconds"] == 98
+            assert vid_list[0]["media_type"] == "video"
+
+            arc_list = local_client.get("/api/v1/jobs?media_type=archive").json()["data"]["items"]
+            assert [item["id"] for item in arc_list] == [jid_pl]
+            assert arc_list[0]["title"] == "Scraped Playlist"
+            assert arc_list[0]["artist"] == "Playlist Channel"
+            assert arc_list[0]["album"] == "Scraped Playlist"
+            assert arc_list[0]["duration_seconds"] == 270
+            assert arc_list[0]["media_type"] == "archive"
+
+            from app.db.database import get_db_read
+            from app.db.repository import get_tracks_for_job
+
+            with get_db_read() as conn:
+                pl_tracks = get_tracks_for_job(conn, jid_pl)
+            assert [t["duration"] for t in pl_tracks] == [120, 150]
+        finally:
+            local_mgr.shutdown(wait=True)
+
+    def test_m36_legacy_migration_backfills_media_type_and_metadata_columns(
+        self, tmp_path
+    ) -> None:
+        """Legacy DB without M36 columns migrates idempotently and backfills media_type."""
+        import sqlite3
+
+        from app.db.repository import init_db, list_jobs_paginated
+
+        legacy_db = tmp_path / "legacy_m36.db"
+        conn = sqlite3.connect(legacy_db)
+        conn.row_factory = sqlite3.Row
+        conn.executescript(
+            """
+            CREATE TABLE jobs (
+                id TEXT PRIMARY KEY,
+                url TEXT NOT NULL,
+                title TEXT,
+                format TEXT NOT NULL,
+                quality TEXT NOT NULL,
+                profile TEXT NOT NULL DEFAULT 'standard',
+                is_playlist INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'queued',
+                progress INTEGER NOT NULL DEFAULT 0,
+                speed REAL NOT NULL DEFAULT 0.0,
+                eta INTEGER NOT NULL DEFAULT 0,
+                file_path TEXT,
+                file_size INTEGER,
+                error_message TEXT,
+                session_id TEXT,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                completed_at TIMESTAMP,
+                expires_at TIMESTAMP
+            );
+            INSERT INTO jobs (
+                id, url, title, format, quality, profile,
+                is_playlist, status, session_id, file_path
+            )
+            VALUES
+                (
+                    'leg-aud', 'https://example.com/1', 'Legacy Audio',
+                    'mp3_320', '320', 'standard', 0, 'completed', 'sess-1',
+                    'data/completed/leg-aud/song.mp3'
+                ),
+                (
+                    'leg-vid', 'https://example.com/2', 'Legacy Video',
+                    'mp4', 'best', 'raw_video', 0, 'completed', 'sess-1',
+                    'data/completed/leg-vid/clip.mp4'
+                ),
+                (
+                    'leg-arc', 'https://example.com/3', 'Legacy Zip',
+                    'flac', 'lossless', 'audiophile', 1, 'completed', 'sess-1',
+                    'data/completed/leg-arc/album.zip'
+                );
+            """
+        )
+        conn.commit()
+
+        init_db(conn)
+        init_db(conn)
+
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(jobs);").fetchall()}
+        assert {"artist", "album", "duration_seconds", "media_type"}.issubset(cols)
+
+        aud_rows, aud_total = list_jobs_paginated(conn, session_id="sess-1", media_type="audio")
+        vid_rows, vid_total = list_jobs_paginated(conn, session_id="sess-1", media_type="video")
+        arc_rows, arc_total = list_jobs_paginated(conn, session_id="sess-1", media_type="archive")
+
+        assert aud_total == 1 and aud_rows[0]["id"] == "leg-aud"
+        assert vid_total == 1 and vid_rows[0]["id"] == "leg-vid"
+        assert arc_total == 1 and arc_rows[0]["id"] == "leg-arc"
+        conn.close()
+
+    def test_m36_repository_like_escaping_for_wildcards_and_metadata_search(
+        self, tmp_path
+    ) -> None:
+        """Repository search escapes %, _, and backslash literals without wildcard leakage."""
+        import sqlite3
+
+        from app.db.repository import init_db, list_jobs_paginated
+
+        db_file = tmp_path / "m36_like.db"
+        conn = sqlite3.connect(db_file)
+        conn.row_factory = sqlite3.Row
+        init_db(conn)
+
+        create_job(
+            conn,
+            job_id="like-literal",
+            url="https://example.com/a",
+            target_format="mp3_320",
+            quality="320",
+            title="100% Pure Track",
+            artist="DJ_Underscore",
+            album=r"Back\Slash Vol",
+            duration_seconds=210,
+            session_id="sess-like",
+        )
+        create_job(
+            conn,
+            job_id="like-decoy",
+            url="https://example.com/b",
+            target_format="mp4",
+            quality="best",
+            profile="raw_video",
+            title="1000 Pure Track",
+            artist="DJXUnderscore",
+            album="BackXSlash Vol",
+            duration_seconds=95,
+            session_id="sess-like",
+        )
+
+        pct_rows, pct_total = list_jobs_paginated(conn, session_id="sess-like", search_query="100%")
+        assert pct_total == 1
+        assert [r["id"] for r in pct_rows] == ["like-literal"]
+
+        only_pct_rows, only_pct_total = list_jobs_paginated(
+            conn, session_id="sess-like", search_query="%"
+        )
+        assert only_pct_total == 1
+        assert [r["id"] for r in only_pct_rows] == ["like-literal"]
+
+        und_rows, und_total = list_jobs_paginated(
+            conn, session_id="sess-like", search_query="DJ_Underscore"
+        )
+        assert und_total == 1
+        assert [r["id"] for r in und_rows] == ["like-literal"]
+
+        bs_rows, bs_total = list_jobs_paginated(
+            conn, session_id="sess-like", search_query=r"Back\Slash"
+        )
+        assert bs_total == 1
+        assert [r["id"] for r in bs_rows] == ["like-literal"]
+
+        vid_rows, vid_total = list_jobs_paginated(
+            conn, session_id="sess-like", media_type="VIDEO", search_query="Pure"
+        )
+        assert vid_total == 1
+        assert [r["id"] for r in vid_rows] == ["like-decoy"]
+
+        conn.close()

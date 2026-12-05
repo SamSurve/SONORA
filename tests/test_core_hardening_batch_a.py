@@ -153,3 +153,42 @@ class TestUploadLikeAndRangeHelpers:
         for bad in ("bytes=1000-1001", "bytes=50-10", "bytes=0-1,2-3", "items=0-10", "bytes=-0"):
             with pytest.raises(ValueError):
                 parse_http_range(bad, 1000)
+
+    def test_classify_and_normalize_media_type(self) -> None:
+        from app.core.constants import classify_media_type, normalize_media_type
+
+        assert normalize_media_type(None) is None
+        assert normalize_media_type("") is None
+        assert normalize_media_type("   ") is None
+        assert normalize_media_type("AUDIO") == "audio"
+        assert normalize_media_type(" Video ") == "video"
+        assert normalize_media_type("archive") == "archive"
+        with pytest.raises(ValueError, match="Unsupported media_type"):
+            normalize_media_type("executable")
+
+        assert classify_media_type(target_format="mp3_320", profile="standard") == "audio"
+        assert classify_media_type(target_format="mp4", profile="raw_video") == "video"
+        assert classify_media_type(target_format="mkv", profile="custom") == "video"
+        assert classify_media_type(target_format="webm", profile="custom") == "video"
+        assert classify_media_type(target_format="mp3_320", is_playlist=True) == "archive"
+        assert (
+            classify_media_type(
+                target_format="mp3_320",
+                file_path="/data/completed/j1/dir.v1/track_without_ext",
+            )
+            == "audio"
+        )
+        assert (
+            classify_media_type(
+                target_format="mp3_320",
+                file_path="/data/completed/j1/bundle.zip",
+            )
+            == "archive"
+        )
+        assert (
+            classify_media_type(
+                target_format="mp4",
+                file_path="/data/completed/j1/clip.webm",
+            )
+            == "video"
+        )
