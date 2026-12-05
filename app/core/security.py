@@ -650,18 +650,24 @@ def parse_http_range(range_header: str, file_size: int) -> tuple[int, int]:
         raise ValueError("Empty byte range bounds.")
 
     if not start_str:
+        if not (end_str.isascii() and end_str.isdigit()):
+            raise ValueError("Suffix byte range length must be an ASCII integer.")
         suffix_len = int(end_str)
         if suffix_len <= 0:
             raise ValueError("Suffix byte range length must be positive.")
         start = max(0, file_size - suffix_len)
         end = file_size - 1
     else:
+        if not (start_str.isascii() and start_str.isdigit()):
+            raise ValueError("Range start must be an ASCII integer.")
         start = int(start_str)
         if start < 0 or start >= file_size:
             raise ValueError("Requested range start exceeds file size.")
         if not end_str:
             end = file_size - 1
         else:
+            if not (end_str.isascii() and end_str.isdigit()):
+                raise ValueError("Range end must be an ASCII integer.")
             end = min(int(end_str), file_size - 1)
             if end < start:
                 raise ValueError("Requested range end precedes start.")

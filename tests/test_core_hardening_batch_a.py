@@ -148,11 +148,29 @@ class TestUploadLikeAndRangeHelpers:
         assert parse_http_range("bytes=0-99", 1000) == (0, 99)
         assert parse_http_range("bytes=500-", 1000) == (500, 999)
         assert parse_http_range("bytes=-200", 1000) == (800, 999)
+        assert parse_http_range("bytes=-5000", 1000) == (0, 999)
         assert parse_http_range("bytes=0-5000", 1000) == (0, 999)
+        assert parse_http_range("bytes=0-", 1) == (0, 0)
 
-        for bad in ("bytes=1000-1001", "bytes=50-10", "bytes=0-1,2-3", "items=0-10", "bytes=-0"):
+        for bad in (
+            "bytes=1000-1001",
+            "bytes=50-10",
+            "bytes=0-1,2-3",
+            "items=0-10",
+            "bytes=-0",
+            "bytes=+0-5",
+            "bytes=-+5",
+            "bytes=1_0-2_0",
+            "bytes=0-2_0",
+            "bytes=abc-def",
+            "bytes=-",
+            "bytes=",
+        ):
             with pytest.raises(ValueError):
                 parse_http_range(bad, 1000)
+
+        with pytest.raises(ValueError, match="empty file"):
+            parse_http_range("bytes=0-1", 0)
 
     def test_classify_and_normalize_media_type(self) -> None:
         from app.core.constants import classify_media_type, normalize_media_type
