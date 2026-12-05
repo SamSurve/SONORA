@@ -108,6 +108,8 @@
     elements.libraryStatusFilter = document.getElementById('library-status-filter');
     elements.libraryProfileFilter = document.getElementById('library-profile-filter');
     elements.libraryRefreshBtn = document.getElementById('library-refresh-btn');
+    elements.libraryClearFinishedBtn = document.getElementById('library-clear-finished-btn');
+    elements.libraryFeedback = document.getElementById('library-feedback');
     elements.libraryTable = document.getElementById('library-table');
     elements.libraryTbody = document.getElementById('library-tbody');
     elements.libraryLoading = document.getElementById('library-loading');
@@ -1417,6 +1419,19 @@
     debouncedSearch: null,
   };
 
+  function showLibraryFeedback(message, isError = false) {
+    if (!elements.libraryFeedback) return;
+    if (!message) {
+      elements.libraryFeedback.textContent = '';
+      elements.libraryFeedback.classList.remove('is-error');
+      elements.libraryFeedback.style.display = 'none';
+      return;
+    }
+    elements.libraryFeedback.textContent = message;
+    elements.libraryFeedback.classList.toggle('is-error', Boolean(isError));
+    elements.libraryFeedback.style.display = 'block';
+  }
+
   async function fetchLibraryJobs() {
     if (!elements.libraryTbody) return;
 
@@ -1459,8 +1474,14 @@
       const items = data.items || [];
       const pagination = data.pagination || {};
 
+      const totalPages = pagination.total_pages || 1;
+      if (items.length === 0 && (pagination.total_items || 0) > 0 && libraryState.page > totalPages) {
+        libraryState.page = totalPages;
+        return fetchLibraryJobs();
+      }
+
       libraryState.totalItems = pagination.total_items || 0;
-      libraryState.totalPages = pagination.total_pages || 1;
+      libraryState.totalPages = totalPages;
 
       renderLibraryTable(items);
       updateLibraryPagination(pagination);
@@ -1514,23 +1535,24 @@
 
       const statusBadgeClass = `status-${job.status || 'queued'}`;
 
-      let actionsHtml = `<button type="button" class="btn btn-secondary btn-sm view-details-btn" data-id="${job.id}" title="View details and tracks">Details</button>`;
+      let actionsHtml = `<button type="button" class="btn btn-secondary btn-sm view-details-btn" data-id="${escapeHtml(job.id)}" title="View details and tracks">Details</button>`;
 
       if (job.file_available && job.download_url) {
-        actionsHtml += ` <a href="${job.download_url}" class="btn btn-primary btn-sm" download title="Download file">Download</a>`;
+        actionsHtml += ` <a href="${escapeHtml(job.download_url)}" class="btn btn-primary btn-sm" download title="Download file">Download</a>`;
       } else if (job.status === 'completed' && !job.file_available) {
         actionsHtml += ` <span class="status-badge status-expired" title="File was purged from storage by Janitor">Purged</span>`;
       }
 
       const activeStatuses = ['queued', 'fetching_metadata', 'downloading', 'converting', 'tagging'];
       if (!activeStatuses.includes(job.status)) {
-        actionsHtml += ` <button type="button" class="btn btn-secondary btn-sm retry-job-btn" data-id="${job.id}" title="Retry job">Retry</button>`;
+        actionsHtml += ` <button type="button" class="btn btn-secondary btn-sm retry-job-btn" data-id="${escapeHtml(job.id)}" title="Retry job">Retry</button>`;
+        actionsHtml += ` <button type="button" class="btn btn-danger-outline btn-sm delete-job-btn" data-id="${escapeHtml(job.id)}" title="Delete job and files">Delete</button>`;
       }
 
       tr.innerHTML = `
         <td>
           <div class="job-title-cell">
-            <a href="#" class="job-title-text view-details-btn" data-id="${job.id}" title="${escapeHtml(title)}">${escapeHtml(title)}</a>
+            <a href="#" class="job-title-text view-details-btn" data-id="${escapeHtml(job.id)}" title="${escapeHtml(title)}">${escapeHtml(title)}</a>
             <span class="job-meta-text">ID: ${shortId} • <a href="${escapeHtml(job.url)}" target="_blank" rel="noopener noreferrer" style="color:inherit;text-decoration:underline;">Source</a></span>
           </div>
         </td>
@@ -1570,6 +1592,13 @@
       btn.addEventListener('click', () => {
         const jobId = btn.getAttribute('data-id');
         if (jobId) retryJob(jobId, btn);
+      });
+    });
+
+    elements.libraryTbody.querySelectorAll('.delete-job-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const jobId = btn.getAttribute('data-id');
+        if (jobId) deleteJob(jobId, btn);
       });
     });
   }
@@ -1653,11 +1682,6 @@
         `;
       }
 
-      let downloadActionHtml = '';
-      if (job.file_available && job.download_url) {
-        downloadActionHtml = `<a href="${job.download_url}" class="btn btn-primary" download>Download File</a>`;
-      }
-
       elements.modalJobBody.innerHTML = `
         <div class="detail-grid">
           <div class="detail-item">
@@ -1695,13 +1719,34 @@
       `;
 
       if (elements.modalJobFooter) {
-        elements.modalJobFooter.innerHTML = '';
-        if (downloadActionHtml) {
-          elements.modalJobFooter.innerHTML += downloadActionHtml;
+        elements.modalJobFooter.replaceChildren();
+        if (job.file_available && job.download_url) {
+          const dlLink = document.createElement('a');
+          dlLink.href = job.download_url;
+          dlLink.className = 'btn btn-primary';
+          dlLink.setAttribute('download', '');
+          dlLink.textContent = 'Download File';
+          elements.modalJobFooter.appendChild(dlLink);
         }
-        elements.modalJobFooter.innerHTML += '<button type="button" id="modal-dismiss-btn-dyn" class="btn btn-secondary">Close</button>';
-        const dynClose = document.getElementById('modal-dismiss-btn-dyn');
-        if (dynClose) dynClose.addEventListener('click', closeJobDetailsModal);
+        const activeStatuses = ['queued', 'fetching_metadata', 'downloading', 'converting', 'tagging'];
+        if (!activeStatuses.includes(job.status)) {
+          const deleteBtn = document.createElement('button');
+          deleteBtn.type = 'button';
+          deleteBtn.id = 'modal-delete-btn';
+          deleteBtn.className = 'btn btn-danger-outline';
+          deleteBtn.textContent = 'Delete';
+          deleteBtn.addEventListener('click', () => {
+            deleteJob(job.id, deleteBtn, { closeModal: true });
+          });
+          elements.modalJobFooter.appendChild(deleteBtn);
+        }
+        const dynClose = document.createElement('button');
+        dynClose.type = 'button';
+        dynClose.id = 'modal-dismiss-btn-dyn';
+        dynClose.className = 'btn btn-secondary';
+        dynClose.textContent = 'Close';
+        dynClose.addEventListener('click', closeJobDetailsModal);
+        elements.modalJobFooter.appendChild(dynClose);
       }
     } catch (err) {
       console.error('Failed to load job details:', err);
@@ -1753,6 +1798,113 @@
       if (btnEl) {
         btnEl.disabled = false;
         btnEl.textContent = 'Retry';
+      }
+    }
+  }
+
+  async function deleteJob(jobId, btnEl, options = {}) {
+    if (!jobId) return;
+    if (btnEl) {
+      btnEl.disabled = true;
+      btnEl.textContent = 'Deleting...';
+    }
+
+    try {
+      const res = await fetch(`/api/v1/jobs/${encodeURIComponent(jobId)}`, {
+        method: 'DELETE',
+      });
+      let json = null;
+      try {
+        json = await res.json();
+      } catch (_parseErr) {
+        json = null;
+      }
+
+      if (!res.ok) {
+        const msg = json?.detail?.message || `Failed to delete job (HTTP ${res.status}).`;
+        showLibraryFeedback(msg, true);
+        if (res.status === 404) {
+          await fetchLibraryJobs();
+        }
+        return;
+      }
+
+      if (options.closeModal) {
+        closeJobDetailsModal();
+      }
+      if (context.currentJobId === jobId && context.currentState !== States.DOWNLOADING) {
+        context.currentJobId = null;
+      }
+      showLibraryFeedback('Deleted job and removed stored files.', false);
+      await fetchLibraryJobs();
+    } catch (err) {
+      console.error('Error deleting job:', err);
+      showLibraryFeedback('Network error while deleting job. Please try again.', true);
+    } finally {
+      if (btnEl && btnEl.isConnected) {
+        btnEl.disabled = false;
+        btnEl.textContent = 'Delete';
+      }
+    }
+  }
+
+  async function clearFinishedJobs() {
+    const btnEl = elements.libraryClearFinishedBtn;
+    if (btnEl) {
+      btnEl.disabled = true;
+      btnEl.textContent = 'Clearing...';
+    }
+
+    try {
+      const res = await fetch('/api/v1/jobs', { method: 'DELETE' });
+      let json = null;
+      try {
+        json = await res.json();
+      } catch (_parseErr) {
+        json = null;
+      }
+
+      if (!res.ok) {
+        const msg =
+          json?.detail?.message || `Failed to clear finished jobs (HTTP ${res.status}).`;
+        showLibraryFeedback(msg, true);
+        return;
+      }
+
+      const data = json?.data || {};
+      const deletedCount = Number(data.deleted_count || 0);
+      const skippedActive = Number(data.skipped_active_count || 0);
+      const failedCount = Number(data.failed_count || 0);
+
+      if (failedCount > 0) {
+        showLibraryFeedback(
+          `Cleared ${deletedCount} finished job(s); ${failedCount} could not be removed because files are in use.`,
+          true
+        );
+      } else if (deletedCount === 0 && skippedActive > 0) {
+        showLibraryFeedback(
+          'No finished jobs to clear (active downloads were preserved).',
+          false
+        );
+      } else if (deletedCount === 0) {
+        showLibraryFeedback('No finished jobs to clear.', false);
+      } else if (skippedActive > 0) {
+        showLibraryFeedback(
+          `Cleared ${deletedCount} finished job(s) (${skippedActive} active job(s) preserved).`,
+          false
+        );
+      } else {
+        showLibraryFeedback(`Cleared ${deletedCount} finished job(s).`, false);
+      }
+
+      await fetchLibraryJobs();
+    } catch (err) {
+      console.error('Error clearing finished jobs:', err);
+      showLibraryFeedback('Network error while clearing finished jobs. Please try again.', true);
+    } finally {
+      if (btnEl) {
+        btnEl.disabled = false;
+        btnEl.textContent = 'Clear Finished';
       }
     }
   }
@@ -1817,7 +1969,16 @@
     if (elements.libraryRefreshBtn) {
       elements.libraryRefreshBtn.addEventListener('click', () => {
         if (libraryState.debouncedSearch) libraryState.debouncedSearch.cancel();
+        showLibraryFeedback('');
         fetchLibraryJobs();
+      });
+    }
+
+    // Bulk terminal cleanup button (M35)
+    if (elements.libraryClearFinishedBtn) {
+      elements.libraryClearFinishedBtn.addEventListener('click', () => {
+        if (libraryState.debouncedSearch) libraryState.debouncedSearch.cancel();
+        clearFinishedJobs();
       });
     }
 

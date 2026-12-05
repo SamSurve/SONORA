@@ -799,3 +799,459 @@ class TestSonoraApiEndpoints:
         assert res3.json()["detail"]["code"] == "RATE_LIMIT_EXCEEDED"
         assert res3.headers.get("X-RateLimit-Remaining") == "0"
         assert int(res3.headers.get("Retry-After", "0")) >= 1
+
+    def test_safe_delete_job_endpoint_isolation_conflict_and_disk_cleanup(
+        self, tmp_path
+    ) -> None:
+        """Verifies M35: DELETE /jobs/{id} enforces 404, 409 active guard, and disk purge."""
+        from app.db.database import get_db_read
+        from app.db.repository import add_track_to_job, get_job, get_tracks_for_job
+        from app.services.job_manager import JobContext
+
+        owner_client = TestClient(app)
+        other_client = TestClient(app)
+        assert owner_client.get("/").status_code == 200
+        assert other_client.get("/").status_code == 200
+        owner_session = owner_client.cookies.get(settings.SESSION_COOKIE_NAME)
+        assert owner_session
+
+        # 1. Completed job with tracks + completed & temp directories
+        done_job_id = "m35_delete_done_job"
+        done_completed_dir = settings.COMPLETED_DIR / done_job_id
+        done_temp_dir = settings.TEMP_DIR / done_job_id
+        done_completed_dir.mkdir(parents=True, exist_ok=True)
+        done_temp_dir.mkdir(parents=True, exist_ok=True)
+        done_file = done_completed_dir / "track.mp3"
+        done_file.write_bytes(b"mp3-bytes")
+        (done_temp_dir / "scratch.part").write_bytes(b"temp-bytes")
+
+        with get_db_write() as conn:
+            create_job(
+                conn,
+                done_job_id,
+                "https://example.com/done",
+                "mp3_320",
+                "320",
+                is_playlist=True,
+                session_id=owner_session,
+            )
+            add_track_to_job(conn, done_job_id, 1, "Song One", duration=180)
+            update_job_status(
+                conn,
+                done_job_id,
+                status="completed",
+                progress=100,
+                file_path=str(done_file),
+                file_size=9,
+            )
+
+        # Cross-session delete returns 404 and preserves DB + files
+        cross_res = other_client.delete(f"/api/v1/jobs/{done_job_id}")
+        assert cross_res.status_code == 404
+        assert cross_res.json()["detail"]["code"] == "JOB_NOT_FOUND"
+        assert done_file.exists()
+        assert (done_temp_dir / "scratch.part").exists()
+
+        # Unknown job returns 404
+        missing_res = owner_client.delete("/api/v1/jobs/nonexistent_job_id")
+        assert missing_res.status_code == 404
+
+        # Owner deletes completed job -> 200, DB rows & disk directories removed
+        del_res = owner_client.delete(f"/api/v1/jobs/{done_job_id}")
+        assert del_res.status_code == 200
+        assert del_res.json()["status"] == "success"
+        assert del_res.json()["data"]["job_id"] == done_job_id
+        assert del_res.json()["data"]["deleted"] is True
+        assert not done_completed_dir.exists()
+        assert not done_temp_dir.exists()
+        with get_db_read() as conn:
+            assert get_job(conn, done_job_id) is None
+            assert get_tracks_for_job(conn, done_job_id) == []
+
+        # Second delete returns 404
+        second_res = owner_client.delete(f"/api/v1/jobs/{done_job_id}")
+        assert second_res.status_code == 404
+
+        # 2. Active DB job rejected with 409 Conflict
+        active_job_id = "m35_active_db_job"
+        active_dir = settings.TEMP_DIR / active_job_id
+        active_dir.mkdir(parents=True, exist_ok=True)
+        (active_dir / "active.part").write_bytes(b"working")
+        with get_db_write() as conn:
+            create_job(
+                conn,
+                active_job_id,
+                "https://example.com/active",
+                "mp3_320",
+                "320",
+                session_id=owner_session,
+            )
+            update_job_status(conn, active_job_id, status="downloading", progress=40)
+
+        active_res = owner_client.delete(f"/api/v1/jobs/{active_job_id}")
+        assert active_res.status_code == 409
+        assert active_res.json()["detail"]["code"] == "CONFLICT"
+        assert (active_dir / "active.part").exists()
+
+        # 3. Cancelling job (DB status=cancelled, still in get_running_job_ids()) rejected with 409
+        cancelling_job_id = "m35_cancelling_worker_job"
+        cancelling_dir = settings.TEMP_DIR / cancelling_job_id
+        cancelling_dir.mkdir(parents=True, exist_ok=True)
+        (cancelling_dir / "locked.part").write_bytes(b"still-closing")
+        with get_db_write() as conn:
+            create_job(
+                conn,
+                cancelling_job_id,
+                "https://example.com/cancelling",
+                "mp3_320",
+                "320",
+                session_id=owner_session,
+            )
+            update_job_status(conn, cancelling_job_id, status="cancelled")
+
+        ctx = JobContext(cancelling_job_id)
+        ctx.cancel_event.set()
+        with job_manager._registry_lock:
+            job_manager._active_jobs[cancelling_job_id] = ctx
+        try:
+            cancelling_res = owner_client.delete(f"/api/v1/jobs/{cancelling_job_id}")
+            assert cancelling_res.status_code == 409
+            assert cancelling_res.json()["detail"]["code"] == "CONFLICT"
+            assert (cancelling_dir / "locked.part").exists()
+        finally:
+            with job_manager._registry_lock:
+                job_manager._active_jobs.pop(cancelling_job_id, None)
+
+        # Once worker finishes (removed from _active_jobs), delete succeeds
+        after_res = owner_client.delete(f"/api/v1/jobs/{cancelling_job_id}")
+        assert after_res.status_code == 200
+        assert not cancelling_dir.exists()
+
+    def test_bulk_terminal_cleanup_preserves_active_and_other_sessions(self) -> None:
+        """Verifies M35: DELETE /api/v1/jobs cleans caller terminal jobs only."""
+        from app.db.database import get_db_read
+        from app.db.repository import get_job
+        from app.services.job_manager import JobContext
+
+        owner_client = TestClient(app)
+        other_client = TestClient(app)
+        assert owner_client.get("/").status_code == 200
+        assert other_client.get("/").status_code == 200
+        owner_session = owner_client.cookies.get(settings.SESSION_COOKIE_NAME)
+        other_session = other_client.cookies.get(settings.SESSION_COOKIE_NAME)
+
+        # Owner terminal jobs (completed, failed, expired) + active + cancelling-in-memory
+        for jid, st in (
+            ("bulk_comp", "completed"),
+            ("bulk_fail", "failed"),
+            ("bulk_exp", "expired"),
+            ("bulk_act", "converting"),
+            ("bulk_cancelling", "cancelled"),
+        ):
+            cdir = settings.COMPLETED_DIR / jid
+            tdir = settings.TEMP_DIR / jid
+            cdir.mkdir(parents=True, exist_ok=True)
+            tdir.mkdir(parents=True, exist_ok=True)
+            (cdir / "file.mp3").write_bytes(b"data")
+            (tdir / "tmp.part").write_bytes(b"tmp")
+            with get_db_write() as conn:
+                create_job(
+                    conn,
+                    jid,
+                    f"https://example.com/{jid}",
+                    "mp3_320",
+                    "320",
+                    session_id=owner_session,
+                )
+                update_job_status(conn, jid, status=st)
+
+        # Other session terminal job must stay untouched
+        other_dir = settings.COMPLETED_DIR / "bulk_other"
+        other_dir.mkdir(parents=True, exist_ok=True)
+        (other_dir / "other.mp3").write_bytes(b"other")
+        with get_db_write() as conn:
+            create_job(
+                conn,
+                "bulk_other",
+                "https://example.com/other",
+                "mp3_320",
+                "320",
+                session_id=other_session,
+            )
+            update_job_status(conn, "bulk_other", status="completed")
+
+        # Put bulk_cancelling in active worker registry
+        ctx = JobContext("bulk_cancelling")
+        ctx.cancel_event.set()
+        with job_manager._registry_lock:
+            job_manager._active_jobs["bulk_cancelling"] = ctx
+        try:
+            # Active status filter rejected with 409
+            bad_filter = owner_client.delete("/api/v1/jobs?status=downloading")
+            assert bad_filter.status_code == 409
+
+            res = owner_client.delete("/api/v1/jobs")
+            assert res.status_code == 200
+            data = res.json()["data"]
+            assert data["deleted_count"] == 3
+            assert set(data["deleted_job_ids"]) == {"bulk_comp", "bulk_fail", "bulk_exp"}
+            assert data["skipped_active_count"] == 2
+
+            for removed_id in ("bulk_comp", "bulk_fail", "bulk_exp"):
+                assert not (settings.COMPLETED_DIR / removed_id).exists()
+                assert not (settings.TEMP_DIR / removed_id).exists()
+
+            for kept_id in ("bulk_act", "bulk_cancelling"):
+                assert (settings.COMPLETED_DIR / kept_id).exists()
+                assert (settings.TEMP_DIR / kept_id).exists()
+
+            assert other_dir.exists()
+            with get_db_read() as conn:
+                assert get_job(conn, "bulk_comp") is None
+                assert get_job(conn, "bulk_act") is not None
+                assert get_job(conn, "bulk_cancelling") is not None
+                assert get_job(conn, "bulk_other") is not None
+        finally:
+            with job_manager._registry_lock:
+                job_manager._active_jobs.pop("bulk_cancelling", None)
+
+    def test_cors_allows_delete_method_and_library_delete_ui_controls(self) -> None:
+        """Verifies M35: CORS allows DELETE preflight and Library UI exposes delete controls."""
+        preflight = client.options(
+            "/api/v1/jobs/sample-id",
+            headers={
+                "Origin": "http://localhost:8000",
+                "Access-Control-Request-Method": "DELETE",
+            },
+        )
+        assert preflight.status_code == 200
+        allowed_methods = preflight.headers.get("access-control-allow-methods", "")
+        assert "DELETE" in allowed_methods
+
+        html = client.get("/").text
+        assert 'id="library-clear-finished-btn"' in html
+        assert 'id="library-feedback"' in html
+
+        js = client.get("/static/js/app.js").text
+        assert "deleteJob" in js
+        assert "clearFinishedJobs" in js
+        assert "delete-job-btn" in js
+        assert "modal-delete-btn" in js
+        assert "showLibraryFeedback" in js
+        assert "libraryState.page = totalPages" in js
+        assert "method: 'DELETE'" in js
+        assert "/api/v1/jobs/" in js
+
+        css = client.get("/static/css/styles.css").text
+        assert ".btn-danger-outline.btn-sm" in css
+        assert ".library-feedback" in css
+
+    def test_safe_delete_edge_cases_legacy_statuses_lock_and_confinement(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """Verifies M35 edge cases: all active states, legacy NULL session, filter, and lock."""
+        from app.db.database import get_db_read
+        from app.db.repository import get_job
+
+        owner_client = TestClient(app)
+        assert owner_client.get("/").status_code == 200
+        owner_session = owner_client.cookies.get(settings.SESSION_COOKIE_NAME)
+
+        # 1. All 5 active statuses return 409 Conflict
+        for idx, active_status in enumerate(
+            ("queued", "fetching_metadata", "downloading", "converting", "tagging")
+        ):
+            jid = f"m35_active_{idx}"
+            with get_db_write() as conn:
+                create_job(
+                    conn,
+                    jid,
+                    f"https://example.com/{jid}",
+                    "mp3_320",
+                    "320",
+                    session_id=owner_session,
+                )
+                update_job_status(conn, jid, status=active_status)
+            res = owner_client.delete(f"/api/v1/jobs/{jid}")
+            assert res.status_code == 409
+            assert res.json()["detail"]["code"] == "CONFLICT"
+
+        # 2. Legacy job (session_id=None) returns 404 and is untouched by bulk delete
+        legacy_id = "m35_legacy_null_session"
+        with get_db_write() as conn:
+            create_job(
+                conn,
+                legacy_id,
+                "https://example.com/legacy",
+                "mp3_320",
+                "320",
+                session_id=None,
+            )
+            update_job_status(conn, legacy_id, status="completed")
+        assert owner_client.delete(f"/api/v1/jobs/{legacy_id}").status_code == 404
+
+        # 3. Outside file_path is never deleted when deleting job
+        outside_file = tmp_path / "must_survive.txt"
+        outside_file.write_text("safe", encoding="utf-8")
+        confined_id = "m35_confined_check"
+        with get_db_write() as conn:
+            create_job(
+                conn,
+                confined_id,
+                "https://example.com/confined",
+                "mp3_320",
+                "320",
+                session_id=owner_session,
+            )
+            update_job_status(
+                conn,
+                confined_id,
+                status="completed",
+                file_path=str(outside_file),
+                file_size=4,
+            )
+        assert owner_client.delete(f"/api/v1/jobs/{confined_id}").status_code == 200
+        assert outside_file.exists()
+
+        # 4. Bulk status filter: ?status=completed only removes completed; invalid -> 400
+        with get_db_write() as conn:
+            create_job(
+                conn,
+                "m35_filt_comp",
+                "https://example.com/fc",
+                "mp3_320",
+                "320",
+                session_id=owner_session,
+            )
+            update_job_status(conn, "m35_filt_comp", status="completed")
+            create_job(
+                conn,
+                "m35_filt_fail",
+                "https://example.com/ff",
+                "mp3_320",
+                "320",
+                session_id=owner_session,
+            )
+            update_job_status(conn, "m35_filt_fail", status="failed")
+
+        assert owner_client.delete("/api/v1/jobs?status=bogus").status_code == 400
+        filt_res = owner_client.delete("/api/v1/jobs?status=completed")
+        assert filt_res.status_code == 200
+        assert filt_res.json()["data"]["deleted_job_ids"] == ["m35_filt_comp"]
+        with get_db_read() as conn:
+            assert get_job(conn, "m35_filt_fail") is not None
+            assert get_job(conn, legacy_id) is not None
+
+        # 5. If disk removal fails (locked file), DB row is preserved with 409 Conflict
+        monkeypatch.setattr(
+            "app.services.job_manager.cleanup_job_completed_dir",
+            lambda _jid: False,
+        )
+        locked_res = owner_client.delete("/api/v1/jobs/m35_filt_fail")
+        assert locked_res.status_code == 409
+        bulk_locked = owner_client.delete("/api/v1/jobs")
+        assert bulk_locked.status_code == 200
+        assert bulk_locked.json()["data"]["deleted_count"] == 0
+        assert bulk_locked.json()["data"]["failed_count"] == 1
+        with get_db_read() as conn:
+            assert get_job(conn, "m35_filt_fail") is not None
+
+    def test_delete_job_record_repository_and_janitor_confinement(
+        self, test_db_conn, tmp_path, monkeypatch
+    ) -> None:
+        """Verifies M35 repository atomic delete and janitor path/symlink confinement."""
+        from pathlib import Path
+
+        from app.db.repository import (
+            add_track_to_job,
+            delete_job_record,
+            delete_terminal_jobs_by_ids,
+            get_job,
+            get_tracks_for_job,
+            list_terminal_jobs_for_session,
+        )
+        from app.engine.janitor import cleanup_job_completed_dir, cleanup_job_temp_dir
+
+        create_job(
+            test_db_conn,
+            job_id="del-done-1",
+            url="https://example.com/1",
+            target_format="mp3_320",
+            quality="320",
+            session_id="session_a",
+        )
+        add_track_to_job(test_db_conn, "del-done-1", 1, "Track 1", duration=120)
+        update_job_status(test_db_conn, "del-done-1", "completed", progress=100)
+
+        create_job(
+            test_db_conn,
+            job_id="del-active-1",
+            url="https://example.com/2",
+            target_format="mp3_320",
+            quality="320",
+            session_id="session_a",
+        )
+        update_job_status(test_db_conn, "del-active-1", "downloading", progress=30)
+
+        create_job(
+            test_db_conn,
+            job_id="del-fail-1",
+            url="https://example.com/3",
+            target_format="mp3_320",
+            quality="320",
+            session_id="session_a",
+        )
+        update_job_status(test_db_conn, "del-fail-1", "failed")
+
+        create_job(
+            test_db_conn,
+            job_id="del-other-1",
+            url="https://example.com/4",
+            target_format="mp3_320",
+            quality="320",
+            session_id="session_b",
+        )
+        update_job_status(test_db_conn, "del-other-1", "completed", progress=100)
+
+        # Mismatched session & active job refused
+        assert delete_job_record(test_db_conn, "del-done-1", session_id="session_b") is False
+        assert delete_job_record(test_db_conn, "del-active-1", session_id="session_a") is False
+
+        # Owner deletes completed job and cascades tracks
+        assert delete_job_record(test_db_conn, "del-done-1", session_id="session_a") is True
+        assert get_job(test_db_conn, "del-done-1") is None
+        assert get_tracks_for_job(test_db_conn, "del-done-1") == []
+
+        terminal_a = list_terminal_jobs_for_session(test_db_conn, session_id="session_a")
+        assert {j["id"] for j in terminal_a} == {"del-fail-1"}
+
+        deleted_ids = delete_terminal_jobs_by_ids(
+            test_db_conn,
+            ["del-fail-1", "del-active-1", "del-other-1"],
+            session_id="session_a",
+        )
+        assert deleted_ids == ["del-fail-1"]
+        assert get_job(test_db_conn, "del-active-1") is not None
+        assert get_job(test_db_conn, "del-other-1") is not None
+
+        # Janitor confinement rejects traversal and symlinks
+        sentinel = tmp_path / "keep_me.txt"
+        sentinel.write_text("do not delete", encoding="utf-8")
+        for bad_id in ("", ".", "..", "../outside", "..\\outside", "nested/child", "bad\x00id"):
+            assert cleanup_job_temp_dir(bad_id) is False
+            assert cleanup_job_completed_dir(bad_id) is False
+        assert sentinel.exists()
+
+        symlink_target = settings.TEMP_DIR / "symlink_job"
+        symlink_target.mkdir(parents=True, exist_ok=True)
+        (symlink_target / "keep.part").write_bytes(b"keep")
+        orig_is_symlink = Path.is_symlink
+
+        def fake_is_symlink(self_path: Path) -> bool:
+            if self_path.name == "symlink_job":
+                return True
+            return orig_is_symlink(self_path)
+
+        monkeypatch.setattr(Path, "is_symlink", fake_is_symlink)
+        assert cleanup_job_temp_dir("symlink_job") is False
+        assert (symlink_target / "keep.part").exists()

@@ -8,6 +8,21 @@ import sqlite3
 from datetime import UTC, datetime
 from typing import Any
 
+ACTIVE_JOB_STATUSES: tuple[str, ...] = (
+    "queued",
+    "fetching_metadata",
+    "downloading",
+    "converting",
+    "tagging",
+)
+
+TERMINAL_JOB_STATUSES: tuple[str, ...] = (
+    "completed",
+    "failed",
+    "cancelled",
+    "expired",
+)
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY,
@@ -399,3 +414,106 @@ def list_jobs_paginated(
     rows = [dict(r) for r in cursor.fetchall()]
     return rows, total_count
 
+
+def list_terminal_jobs_for_session(
+    conn: sqlite3.Connection,
+    session_id: str,
+    status: str | None = None,
+) -> list[dict[str, Any]]:
+    """Lists terminal-state jobs belonging to a specific session_id."""
+    if not session_id:
+        return []
+    if status is not None:
+        if status not in TERMINAL_JOB_STATUSES:
+            return []
+        cursor = conn.execute(
+            "SELECT * FROM jobs WHERE session_id = ? AND status = ? ORDER BY created_at DESC",
+            (session_id, status),
+        )
+    else:
+        cursor = conn.execute(
+            """
+            SELECT * FROM jobs
+            WHERE session_id = ?
+              AND status IN ('completed', 'failed', 'cancelled', 'expired')
+            ORDER BY created_at DESC
+            """,
+            (session_id,),
+        )
+    return [dict(row) for row in cursor.fetchall()]
+
+
+def count_active_jobs_for_session(conn: sqlite3.Connection, session_id: str) -> int:
+    """Counts jobs belonging to session_id currently in an active non-terminal state."""
+    if not session_id:
+        return 0
+    cursor = conn.execute(
+        """
+        SELECT COUNT(*) FROM jobs
+        WHERE session_id = ?
+          AND status IN ('queued', 'fetching_metadata', 'downloading', 'converting', 'tagging')
+        """,
+        (session_id,),
+    )
+    row = cursor.fetchone()
+    return int(row[0]) if row else 0
+
+
+def delete_job_record(
+    conn: sqlite3.Connection,
+    job_id: str,
+    session_id: str | None = None,
+) -> bool:
+    """Atomically deletes a non-active job and its child tracks, optionally scoped by session."""
+    if session_id is not None:
+        cursor = conn.execute(
+            "SELECT status FROM jobs WHERE id = ? AND session_id = ?",
+            (job_id, session_id),
+        )
+    else:
+        cursor = conn.execute("SELECT status FROM jobs WHERE id = ?", (job_id,))
+
+    row = cursor.fetchone()
+    if not row or row["status"] in ACTIVE_JOB_STATUSES:
+        return False
+
+    conn.execute("DELETE FROM tracks WHERE job_id = ?", (job_id,))
+    if session_id is not None:
+        del_cursor = conn.execute(
+            """
+            DELETE FROM jobs
+            WHERE id = ?
+              AND session_id = ?
+              AND status NOT IN (
+                  'queued', 'fetching_metadata', 'downloading', 'converting', 'tagging'
+              )
+            """,
+            (job_id, session_id),
+        )
+    else:
+        del_cursor = conn.execute(
+            """
+            DELETE FROM jobs
+            WHERE id = ?
+              AND status NOT IN (
+                  'queued', 'fetching_metadata', 'downloading', 'converting', 'tagging'
+              )
+            """,
+            (job_id,),
+        )
+    return del_cursor.rowcount > 0
+
+
+def delete_terminal_jobs_by_ids(
+    conn: sqlite3.Connection,
+    job_ids: list[str],
+    session_id: str,
+) -> list[str]:
+    """Atomically deletes the given non-active job IDs owned by session_id."""
+    if not session_id or not job_ids:
+        return []
+    deleted_ids: list[str] = []
+    for job_id in job_ids:
+        if delete_job_record(conn, job_id, session_id=session_id):
+            deleted_ids.append(job_id)
+    return deleted_ids

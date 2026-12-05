@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import APIRouter, HTTPException, Request, Response, status
+from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
@@ -37,7 +37,9 @@ from app.engine.ytdlp_engine import ProgressEvent
 from app.models.metadata import MetadataOverride
 from app.services.job_manager import (
     InvalidFormatException,
+    JobConflictException,
     JobManager,
+    JobNotFoundException,
     PlaylistQuotaExceededException,
     RateLimiter,
     RateLimitExceededException,
@@ -601,6 +603,58 @@ async def cancel_job_execution(job_id: str, request: Request) -> dict[str, Any]:
             "status": JobStatus.CANCELLED.value,
         },
     }
+
+
+@router.delete("/jobs")
+async def bulk_delete_terminal_jobs(
+    request: Request,
+    status_filter: str | None = Query(default=None, alias="status"),
+) -> dict[str, Any]:
+    """Safely deletes terminal jobs belonging to the calling session, preserving active jobs."""
+    session_id, _ = get_or_create_session_id(request)
+    manager = get_job_manager()
+    try:
+        summary = manager.delete_terminal_jobs(
+            session_id=session_id,
+            status_filter=status_filter,
+        )
+        return {"status": "success", "data": summary}
+    except JobConflictException as e:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": ErrorCode.CONFLICT.value, "message": str(e)},
+        ) from e
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": ErrorCode.INVALID_FORMAT.value, "message": str(e)},
+        ) from e
+
+
+@router.delete("/jobs/{job_id}")
+async def delete_download_job(job_id: str, request: Request) -> dict[str, Any]:
+    """Safely deletes a non-active job and its disk files for the calling session."""
+    session_id, _ = get_or_create_session_id(request)
+    manager = get_job_manager()
+    try:
+        manager.delete_job(job_id=job_id, session_id=session_id)
+        return {
+            "status": "success",
+            "data": {
+                "job_id": job_id,
+                "deleted": True,
+            },
+        }
+    except JobNotFoundException as e:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": ErrorCode.JOB_NOT_FOUND.value, "message": "Job not found"},
+        ) from e
+    except JobConflictException as e:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": ErrorCode.CONFLICT.value, "message": str(e)},
+        ) from e
 
 
 @router.get("/jobs/{job_id}/events")

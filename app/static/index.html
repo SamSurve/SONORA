@@ -485,8 +485,13 @@
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 4v6h-6"></path><path d="M1 20v-6h6"></path><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
                 <span>Refresh</span>
               </button>
+              <button type="button" id="library-clear-finished-btn" class="btn btn-danger-outline btn-sm clear-finished-btn" title="Delete all finished, failed, cancelled, and expired jobs" aria-label="Clear finished jobs">
+                <span>Clear Finished</span>
+              </button>
             </div>
           </div>
+
+          <div id="library-feedback" class="library-feedback" role="status" aria-live="polite" style="display:none;"></div>
 
           <!-- Library Table / List Container -->
           <div class="library-table-wrapper" tabindex="0" role="region" aria-label="Downloads table">

@@ -66,9 +66,43 @@ def safe_rmtree(dir_path: Path, max_retries: int = 3) -> bool:
     return not dir_path.exists()
 
 
+def _resolve_confined_job_dir(base_dir: Path, job_id: str) -> Path | None:
+    """Resolves an immediate job subdirectory inside base_dir, rejecting traversal or symlinks."""
+    if (
+        not isinstance(job_id, str)
+        or not job_id
+        or job_id.strip() != job_id
+        or job_id in (".", "..")
+        or any(sep in job_id for sep in ("/", "\\", "\x00"))
+    ):
+        logger.warning("Rejected unsafe job directory identifier: %r", job_id)
+        return None
+
+    try:
+        base_resolved = base_dir.resolve()
+        candidate = base_dir / job_id
+        if candidate.is_symlink():
+            logger.warning("Refusing to traverse symlink job directory: %s", candidate)
+            return None
+        resolved_candidate = candidate.resolve()
+        if resolved_candidate.parent != base_resolved:
+            logger.warning(
+                "Rejected job directory outside storage root: '%s' not directly in '%s'",
+                resolved_candidate,
+                base_resolved,
+            )
+            return None
+        return candidate
+    except OSError as exc:
+        logger.warning("Failed to resolve job directory for '%s': %s", job_id, exc)
+        return None
+
+
 def cleanup_job_temp_dir(job_id: str) -> bool:
     """Safely and recursively removes a job's temporary scratch directory."""
-    temp_dir = settings.TEMP_DIR / job_id
+    temp_dir = _resolve_confined_job_dir(settings.TEMP_DIR, job_id)
+    if temp_dir is None:
+        return False
     if temp_dir.exists():
         try:
             success = safe_rmtree(temp_dir)
@@ -83,7 +117,9 @@ def cleanup_job_temp_dir(job_id: str) -> bool:
 
 def cleanup_job_completed_dir(job_id: str) -> bool:
     """Safely removes a job's completed files directory."""
-    completed_dir = settings.COMPLETED_DIR / job_id
+    completed_dir = _resolve_confined_job_dir(settings.COMPLETED_DIR, job_id)
+    if completed_dir is None:
+        return False
     if completed_dir.exists():
         try:
             success = safe_rmtree(completed_dir)

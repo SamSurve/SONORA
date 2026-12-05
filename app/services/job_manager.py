@@ -37,10 +37,16 @@ from app.core.security import (
 )
 from app.db.database import get_db_read, get_db_write
 from app.db.repository import (
+    ACTIVE_JOB_STATUSES,
+    TERMINAL_JOB_STATUSES,
     add_track_to_job,
+    count_active_jobs_for_session,
     create_job,
+    delete_job_record,
+    delete_terminal_jobs_by_ids,
     get_active_job_ids,
     get_job,
+    list_terminal_jobs_for_session,
     update_job_status,
     update_track_status,
 )
@@ -82,6 +88,14 @@ class RateLimitExceededException(Exception):
 
 class InvalidFormatException(ValueError):
     """Raised when target audio format, bitrate, or profile pairing is invalid."""
+
+
+class JobNotFoundException(Exception):
+    """Raised when a target job does not exist or is outside the caller's session."""
+
+
+class JobConflictException(Exception):
+    """Raised when an operation conflicts with an active, cancelling, or locked job."""
 
 
 DISK_FULL_ERRNOS = {
@@ -1317,6 +1331,140 @@ class JobManager:
         """Retrieves job status from SQLite, optionally checking session ownership."""
         with get_db_read() as conn:
             return get_job(conn, job_id, session_id=session_id)
+
+    @staticmethod
+    def _cleanup_job_storage(job_id: str, file_path_str: str | None = None) -> bool:
+        """Safely reclaims completed and temp directories (plus confined single-file artifacts)."""
+        completed_ok = cleanup_job_completed_dir(job_id)
+        temp_ok = cleanup_job_temp_dir(job_id)
+
+        if file_path_str:
+            try:
+                candidate = Path(file_path_str)
+                completed_root = settings.COMPLETED_DIR.resolve()
+                if not candidate.is_symlink():
+                    resolved_file = candidate.resolve()
+                    if (
+                        resolved_file.parent == completed_root
+                        and resolved_file.is_file()
+                        and job_id in resolved_file.name
+                    ):
+                        resolved_file.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Failed to remove legacy file for job '%s': %s", job_id, exc)
+                completed_ok = False
+
+        return completed_ok and temp_ok
+
+    def delete_job(self, job_id: str, session_id: str | None) -> bool:
+        """Safely deletes a session-owned terminal job, its tracks, and physical storage."""
+        if not session_id:
+            raise JobNotFoundException("Job not found")
+
+        with get_db_read() as conn:
+            job = get_job(conn, job_id, session_id=session_id)
+        if not job:
+            raise JobNotFoundException("Job not found")
+
+        if job.get("status") in ACTIVE_JOB_STATUSES or job_id in self.get_running_job_ids():
+            raise JobConflictException(
+                "Cannot delete an active or cancelling job. Wait for it to finish first."
+            )
+
+        if not self._cleanup_job_storage(job_id, job.get("file_path")):
+            raise JobConflictException(
+                "Could not remove job files from storage because they are currently in use."
+            )
+
+        if job_id in self.get_running_job_ids():
+            raise JobConflictException(
+                "Cannot delete an active or cancelling job. Wait for it to finish first."
+            )
+
+        with get_db_write() as conn:
+            deleted = delete_job_record(conn, job_id, session_id=session_id)
+            if not deleted:
+                existing = get_job(conn, job_id, session_id=session_id)
+                if existing and existing.get("status") in ACTIVE_JOB_STATUSES:
+                    raise JobConflictException(
+                        "Cannot delete an active or cancelling job. Wait for it to finish first."
+                    )
+                raise JobNotFoundException("Job not found")
+
+        logger.info("Safely deleted job '%s' and reclaimed storage.", job_id)
+        return True
+
+    def delete_terminal_jobs(
+        self,
+        session_id: str | None,
+        status_filter: str | None = None,
+    ) -> dict[str, Any]:
+        """Bulk-deletes session-owned terminal jobs while skipping active/cancelling workers."""
+        if not session_id:
+            return {
+                "deleted_count": 0,
+                "deleted_job_ids": [],
+                "skipped_active_count": 0,
+                "failed_count": 0,
+            }
+
+        norm_status: str | None = None
+        if status_filter is not None and status_filter.strip():
+            norm_status = status_filter.strip().lower()
+            if norm_status in ACTIVE_JOB_STATUSES:
+                raise JobConflictException(
+                    f"Cannot bulk-delete jobs in active status '{norm_status}'."
+                )
+            if norm_status not in TERMINAL_JOB_STATUSES:
+                allowed = ", ".join(TERMINAL_JOB_STATUSES)
+                raise ValueError(
+                    f"Unsupported terminal status filter '{status_filter}'. Allowed: {allowed}."
+                )
+
+        with get_db_read() as conn:
+            candidates = list_terminal_jobs_for_session(
+                conn, session_id=session_id, status=norm_status
+            )
+            active_db_count = (
+                count_active_jobs_for_session(conn, session_id=session_id)
+                if norm_status is None
+                else 0
+            )
+
+        running_ids = self.get_running_job_ids()
+        skipped_running = 0
+        failed_count = 0
+        reclaimed_candidates: list[str] = []
+
+        for job in candidates:
+            jid = job["id"]
+            if jid in running_ids:
+                skipped_running += 1
+                continue
+            if self._cleanup_job_storage(jid, job.get("file_path")):
+                reclaimed_candidates.append(jid)
+            else:
+                failed_count += 1
+
+        final_running_ids = self.get_running_job_ids()
+        eligible_ids: list[str] = []
+        for jid in reclaimed_candidates:
+            if jid in final_running_ids:
+                skipped_running += 1
+            else:
+                eligible_ids.append(jid)
+
+        deleted_ids: list[str] = []
+        if eligible_ids:
+            with get_db_write() as conn:
+                deleted_ids = delete_terminal_jobs_by_ids(conn, eligible_ids, session_id=session_id)
+
+        return {
+            "deleted_count": len(deleted_ids),
+            "deleted_job_ids": deleted_ids,
+            "skipped_active_count": active_db_count + skipped_running,
+            "failed_count": failed_count,
+        }
 
     def shutdown(self, wait: bool = True) -> None:
         """Gracefully terminates the worker thread pool."""

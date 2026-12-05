@@ -891,6 +891,24 @@ body {
   color: var(--accent-violet);
 }
 
+.btn-danger-outline.btn-sm {
+  background: transparent;
+  border: 1px solid var(--error-border);
+  color: var(--error-text);
+}
+
+.btn-danger-outline.btn-sm:hover:not(:disabled) {
+  background-color: var(--error-bg);
+  border-color: var(--error-text);
+  color: var(--error-text);
+}
+
+.btn:disabled,
+.btn-sm:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 .btn-text-danger {
   background: transparent;
   border: none;
@@ -1416,6 +1434,21 @@ body {
   padding: 1.15rem 1.25rem;
   border-bottom: 1px solid var(--border-color);
   background-color: var(--bg-surface);
+}
+
+.library-feedback {
+  padding: 0.7rem 1.25rem;
+  font-size: 0.84rem;
+  font-weight: 500;
+  background-color: var(--success-bg);
+  color: var(--success-text);
+  border-bottom: 1px solid var(--success-border);
+}
+
+.library-feedback.is-error {
+  background-color: var(--error-bg);
+  color: var(--error-text);
+  border-bottom-color: var(--error-border);
 }
 
 .library-search-box {
@@ -2135,6 +2168,10 @@ body {
   }
   .library-toolbar {
     padding: 1rem;
+  }
+  .library-filters .refresh-btn,
+  .library-filters .clear-finished-btn {
+    flex: 1 1 auto;
   }
   .detail-grid {
     grid-template-columns: minmax(0, 1fr);
