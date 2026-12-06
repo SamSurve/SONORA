@@ -31,6 +31,7 @@ from app.core.constants import (
     classify_media_type,
     parse_and_validate_audio_target,
 )
+from app.core.logging import redact_secrets
 from app.core.security import (
     InvalidURLException,
     SSRFSecurityException,
@@ -401,6 +402,8 @@ class JobContext:
                 self.listeners.remove(callback)
 
     def emit(self, event: ProgressEvent) -> None:
+        if isinstance(event.current_track, str):
+            event.current_track = redact_secrets(event.current_track)
         with self._lock:
             self.last_event = event
             current_listeners = list(self.listeners)
@@ -579,7 +582,7 @@ class JobManager:
                     fmt_raw, qual_raw
                 )
             except ValueError as exc:
-                raise InvalidFormatException(str(exc)) from exc
+                raise InvalidFormatException(redact_secrets(str(exc))) from exc
 
             if canonical_code == "flac":
                 return DownloadProfile.AUDIOPHILE.value, "flac", norm_q
@@ -641,7 +644,7 @@ class JobManager:
         try:
             _, norm_q, canonical_code = parse_and_validate_audio_target(final_target, qual_raw)
         except ValueError as exc:
-            raise InvalidFormatException(str(exc)) from exc
+            raise InvalidFormatException(redact_secrets(str(exc))) from exc
         resolved_profile = (
             DownloadProfile.STANDARD.value if canonical_code == "mp3_320" else "custom"
         )
@@ -1101,7 +1104,9 @@ class JobManager:
                     # Permanent security violations are NEVER retried
                     logger.error("Permanent security failure in job '%s': %s", job_id, sec_err)
                     self._record_final_state(
-                        job_id, JobStatus.FAILED, f"Security violation: {sec_err}"
+                        job_id,
+                        JobStatus.FAILED,
+                        f"Security violation: {redact_secrets(str(sec_err))}",
                     )
                     return
 
@@ -1124,7 +1129,7 @@ class JobManager:
                             exc,
                         )
                         if isinstance(exc, StorageLimitExceededException) and exc.is_session_quota:
-                            safe_error = str(exc)
+                            safe_error = redact_secrets(str(exc))
                         else:
                             safe_error = (
                                 "Download failed because there is not enough storage space."
@@ -1148,8 +1153,8 @@ class JobManager:
                         logger.error(
                             "Job '%s' exhausted all %d retry attempts.", job_id, max_retries
                         )
-                        # Include error summary while stripping internal local filesystem paths
-                        raw_err = str(exc)
+                        # Include error summary while redacting secrets and local paths
+                        raw_err = redact_secrets(str(exc))
                         clean_err = re.sub(r"[A-Za-z]:\\[^\s]+", "[path]", raw_err)
                         safe_error = f"Download failed after {max_retries} attempts: {clean_err}"
                         self._record_final_state(
@@ -1596,6 +1601,7 @@ class JobManager:
         self, job_id: str, status: JobStatus, error_msg: str | None = None
     ) -> None:
         """Updates terminal state in SQLite and cleans up temp and completed directories."""
+        safe_error_msg = redact_secrets(error_msg) if error_msg else error_msg
         with self._quota_lock:
             self._active_estimated_bytes.pop(job_id, None)
         cleanup_job_temp_dir(job_id)
@@ -1608,7 +1614,7 @@ class JobManager:
                     conn,
                     job_id=job_id,
                     status=status.value,
-                    error_message=error_msg,
+                    error_message=safe_error_msg,
                 )
         except Exception as e:
             logger.error("Failed to record terminal state for job '%s': %s", job_id, e)
@@ -1624,7 +1630,7 @@ class JobManager:
                     percent=0.0,
                     speed_bytes=0.0,
                     eta_seconds=0,
-                    current_track=error_msg or status.value,
+                    current_track=safe_error_msg or status.value,
                 )
             )
 

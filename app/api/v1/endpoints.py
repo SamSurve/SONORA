@@ -26,6 +26,7 @@ from app.core.constants import (
     classify_media_type,
     normalize_media_type,
 )
+from app.core.logging import install_secret_redaction_filters, redact_secrets
 from app.core.security import (
     InvalidURLException,
     SSRFSecurityException,
@@ -58,6 +59,7 @@ router = APIRouter(prefix="/api/v1", tags=["SONORA Core API"])
 
 def get_job_manager() -> JobManager:
     """Retrieves the active global JobManager instance."""
+    install_secret_redaction_filters()
     return job_manager
 
 
@@ -155,13 +157,14 @@ class JobSubmitRequest(BaseModel):
 
 
 def _sanitize_error_message(msg: str) -> str:
-    """Strips internal system file paths and tracebacks from error strings."""
+    """Redacts secrets and strips internal system file paths and tracebacks from error strings."""
     if not msg:
         return "An internal processing error occurred."
     import re
 
+    cleaned = redact_secrets(msg)
     # Replace Windows and Linux file paths
-    cleaned = re.sub(r"[A-Za-z]:\\[^:\n\r]+", "[path]", msg)
+    cleaned = re.sub(r"[A-Za-z]:\\[^:\n\r]+", "[path]", cleaned)
     cleaned = re.sub(r"/[^\s:\n\r]+", "[path]", cleaned)
     # Truncate raw python tracebacks
     if "Traceback (most recent call last):" in cleaned:
@@ -221,7 +224,7 @@ def _validate_media_type_filter(media_type: str | None) -> str | None:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
                 "code": ErrorCode.INVALID_FORMAT.value,
-                "message": str(err),
+                "message": redact_secrets(str(err)),
             },
         ) from err
 
@@ -306,7 +309,7 @@ async def inspect_metadata(
                 "code": ErrorCode.SSRF_VIOLATION.value
                 if isinstance(e, SSRFSecurityException)
                 else ErrorCode.INVALID_URL.value,
-                "message": str(e),
+                "message": redact_secrets(str(e)),
             },
             headers=rate_headers,
         ) from e
@@ -400,7 +403,7 @@ async def create_download_job(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
                 "code": ErrorCode.STORAGE_LIMIT_EXCEEDED.value,
-                "message": str(e),
+                "message": redact_secrets(str(e)),
             },
             headers=rate_headers,
         ) from e
@@ -409,7 +412,7 @@ async def create_download_job(
             status_code=status.HTTP_507_INSUFFICIENT_STORAGE,
             detail={
                 "code": ErrorCode.STORAGE_LIMIT_EXCEEDED.value,
-                "message": str(e),
+                "message": redact_secrets(str(e)),
             },
             headers=rate_headers,
         ) from e
@@ -420,7 +423,7 @@ async def create_download_job(
                 "code": ErrorCode.SSRF_VIOLATION.value
                 if isinstance(e, SSRFSecurityException)
                 else ErrorCode.INVALID_URL.value,
-                "message": str(e),
+                "message": redact_secrets(str(e)),
             },
             headers=rate_headers,
         ) from e
@@ -429,7 +432,7 @@ async def create_download_job(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
                 "code": ErrorCode.INVALID_FORMAT.value,
-                "message": str(e),
+                "message": redact_secrets(str(e)),
             },
             headers=rate_headers,
         ) from e
@@ -604,19 +607,25 @@ async def retry_job_execution(
     except RateLimitExceededException as e:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail={"code": ErrorCode.RATE_LIMIT_EXCEEDED.value, "message": str(e)},
+            detail={"code": ErrorCode.RATE_LIMIT_EXCEEDED.value, "message": redact_secrets(str(e))},
             headers=rate_headers,
         ) from e
     except PlaylistQuotaExceededException as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail={"code": ErrorCode.STORAGE_LIMIT_EXCEEDED.value, "message": str(e)},
+            detail={
+                "code": ErrorCode.STORAGE_LIMIT_EXCEEDED.value,
+                "message": redact_secrets(str(e)),
+            },
             headers=rate_headers,
         ) from e
     except StorageLimitExceededException as e:
         raise HTTPException(
             status_code=status.HTTP_507_INSUFFICIENT_STORAGE,
-            detail={"code": ErrorCode.STORAGE_LIMIT_EXCEEDED.value, "message": str(e)},
+            detail={
+                "code": ErrorCode.STORAGE_LIMIT_EXCEEDED.value,
+                "message": redact_secrets(str(e)),
+            },
             headers=rate_headers,
         ) from e
     except (InvalidURLException, SSRFSecurityException) as e:
@@ -626,7 +635,7 @@ async def retry_job_execution(
                 "code": ErrorCode.SSRF_VIOLATION.value
                 if isinstance(e, SSRFSecurityException)
                 else ErrorCode.INVALID_URL.value,
-                "message": str(e),
+                "message": redact_secrets(str(e)),
             },
             headers=rate_headers,
         ) from e
@@ -635,7 +644,7 @@ async def retry_job_execution(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
                 "code": ErrorCode.INVALID_FORMAT.value,
-                "message": str(e),
+                "message": redact_secrets(str(e)),
             },
             headers=rate_headers,
         ) from e
@@ -692,12 +701,12 @@ async def bulk_delete_terminal_jobs(
     except JobConflictException as e:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail={"code": ErrorCode.CONFLICT.value, "message": str(e)},
+            detail={"code": ErrorCode.CONFLICT.value, "message": redact_secrets(str(e))},
         ) from e
     except ValueError as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail={"code": ErrorCode.INVALID_FORMAT.value, "message": str(e)},
+            detail={"code": ErrorCode.INVALID_FORMAT.value, "message": redact_secrets(str(e))},
         ) from e
 
 
@@ -723,7 +732,7 @@ async def delete_download_job(job_id: str, request: Request) -> dict[str, Any]:
     except JobConflictException as e:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail={"code": ErrorCode.CONFLICT.value, "message": str(e)},
+            detail={"code": ErrorCode.CONFLICT.value, "message": redact_secrets(str(e))},
         ) from e
 
 
@@ -821,19 +830,31 @@ async def stream_job_events(job_id: str, request: Request) -> StreamingResponse:
                     # Wait for event with timeout to periodically poll DB status
                     event = await asyncio.wait_for(queue.get(), timeout=1.0)
                     if event:
-                        event_data = {
+                        is_failed_stage = event.stage == JobStatus.FAILED.value
+                        safe_track = (
+                            _sanitize_error_message(event.current_track)
+                            if is_failed_stage
+                            else (
+                                redact_secrets(event.current_track)
+                                if isinstance(event.current_track, str)
+                                else event.current_track
+                            )
+                        )
+                        event_data: dict[str, Any] = {
                             "job_id": event.job_id,
                             "status": event.stage,
                             "stage": event.stage,
                             "progress": event.percent,
                             "speed": event.speed_bytes,
                             "eta": event.eta_seconds,
-                            "current_title": event.current_track,
-                            "current_track": event.current_track,
+                            "current_title": safe_track,
+                            "current_track": safe_track,
                             "total_tracks": event.total_tracks,
                             "completed_tracks": event.track_index,
                             "track_index": event.track_index,
                         }
+                        if is_failed_stage:
+                            event_data["error_message"] = safe_track
                         yield f"data: {json.dumps(event_data)}\n\n"
                         if event.stage in terminal_states:
                             break
@@ -1014,7 +1035,7 @@ async def download_job_file(job_id: str, request: Request) -> Response:
                 status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE,
                 detail={
                     "code": "RANGE_NOT_SATISFIABLE",
-                    "message": str(err),
+                    "message": redact_secrets(str(err)),
                 },
                 headers={
                     **rate_headers,

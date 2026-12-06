@@ -2101,3 +2101,259 @@ class TestSonoraApiEndpoints:
         assert detail["title"] == xss_title
         assert detail["error_message"] == xss_err
         assert detail["tracks"][0]["track_title"] == xss_track
+
+    def test_m39_api_error_responses_and_500_tracebacks_redact_secrets(
+        self, monkeypatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Verifies M39 scrubs proxy creds, URL tokens, and cookies across API errors & 500s."""
+        import io
+        import logging
+        from unittest.mock import patch
+
+        from app.core.logging import setup_logging
+
+        dummy_proxy = "http://proxyuser:dummy_proxy_secret@proxy.example.com:8080"
+        dummy_url = "https://www.youtube.com/watch?v=abc&token=dummy_tok_123&sig=dummy_sig_456"
+        dummy_cookie = "sonora_session_id=dummy_session_cookie_999"
+
+        # 1. /api/v1/metadata 500 & 400 error responses redact credentials and tokens
+        with patch(
+            "app.api.v1.endpoints.extract_metadata",
+            side_effect=RuntimeError(
+                f"Upstream failed via {dummy_proxy} on {dummy_url} ({dummy_cookie})"
+            ),
+        ):
+            meta_500 = client.post(
+                "/api/v1/metadata",
+                json={"url": "https://www.youtube.com/watch?v=abc"},
+            )
+            assert meta_500.status_code == 500
+            msg_500 = meta_500.json()["detail"]["message"]
+            assert "dummy_proxy_secret" not in msg_500
+            assert "dummy_tok_123" not in msg_500
+            assert "dummy_sig_456" not in msg_500
+            assert "dummy_session_cookie_999" not in msg_500
+
+        bad_url_res = client.post(
+            "/api/v1/metadata",
+            json={"url": "http://user:dummy_ssrf_pw@127.0.0.1/watch?token=dummy_ssrf_tok"},
+        )
+        assert bad_url_res.status_code == 400
+        bad_msg = bad_url_res.json()["detail"]["message"]
+        assert "dummy_ssrf_pw" not in bad_msg
+        assert "dummy_ssrf_tok" not in bad_msg
+
+        # 2. Unhandled 500 traceback via global_exception_handler preserves caplog & scrubs all logs
+        root = logging.getLogger()
+        orig_handlers = list(root.handlers)
+        log_buf = io.StringIO()
+        buf_handler = logging.StreamHandler(log_buf)
+        root.handlers = [buf_handler, caplog.handler]
+        try:
+            setup_logging(level="DEBUG")
+            caplog.set_level(logging.DEBUG)
+            non_raising_client = TestClient(app, raise_server_exceptions=False)
+            with patch(
+                "app.api.v1.endpoints.get_or_create_session_id",
+                side_effect=RuntimeError(
+                    f"Crash proxy={dummy_proxy} url={dummy_url} "
+                    f"cookie={dummy_cookie} header=Authorization: Bearer dummy_bearer_xyz"
+                ),
+            ):
+                unhandled = non_raising_client.get("/api/v1/jobs")
+            assert unhandled.status_code == 500
+            assert unhandled.json()["code"] == "INTERNAL_ERROR"
+            assert "dummy_proxy_secret" not in unhandled.text
+            assert "dummy_bearer_xyz" not in unhandled.text
+            assert "dummy_session_cookie_999" not in unhandled.text
+
+            for captured in (log_buf.getvalue(), caplog.text):
+                assert "Unhandled Exception" in captured
+                assert "dummy_proxy_secret" not in captured
+                assert "dummy_tok_123" not in captured
+                assert "dummy_sig_456" not in captured
+                assert "dummy_bearer_xyz" not in captured
+                assert "dummy_session_cookie_999" not in captured
+                assert "[REDACTED]" in captured
+        finally:
+            root.handlers = orig_handlers
+
+        # 3. Remaining 400 validation error paths also redact secrets
+        media_bad = client.get(
+            "/api/v1/jobs",
+            params={"media_type": "https://u:media_secret_pw@proxy.local?token=media_tok"},
+        )
+        assert media_bad.status_code == 400
+        assert "media_secret_pw" not in media_bad.text
+        assert "media_tok" not in media_bad.text
+
+    def test_m39_persisted_job_failure_and_cookies_absent_from_logs_and_db(
+        self, tmp_path, monkeypatch, mock_public_dns, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Verifies M39 scrubs persisted job errors and keeps cookie/proxy secrets out of logs."""
+        import io
+        import logging
+        from pathlib import Path
+        from unittest.mock import patch
+
+        import yt_dlp
+
+        from app.core.logging import setup_logging
+        from app.services.job_manager import JobManager
+
+        cookie_file = Path(tmp_path) / "dummy_cookies.txt"
+        dummy_sid = "DUMMY_NETSCAPE_SID_VALUE_54321"
+        cookie_file.write_text(
+            f"# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tFALSE\t0\tSID\t{dummy_sid}\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(settings, "YTDLP_COOKIES_PATH", cookie_file)
+        monkeypatch.setattr(
+            settings, "YTDLP_PROXY", "http://cfg_u:dummy_cfg_proxy_pw@proxy.local:8080"
+        )
+        monkeypatch.setattr(settings, "RETRY_BACKOFF_BASE_SECONDS", 0.01)
+
+        root = logging.getLogger()
+        orig_handlers = list(root.handlers)
+        log_buf = io.StringIO()
+        root.handlers = [logging.StreamHandler(log_buf), caplog.handler]
+        job_mgr = JobManager(max_workers=1)
+        try:
+            setup_logging(level="DEBUG")
+            caplog.set_level(logging.DEBUG)
+            client.get("/")
+            sess_id = client.cookies.get(settings.SESSION_COOKIE_NAME)
+            assert sess_id
+
+            def _fake_extract_info(ydl_self, url, download=True):
+                cookie_header = "; ".join(f"{c.name}={c.value}" for c in ydl_self.cookiejar)
+                logging.getLogger("app.engine.ytdlp_engine").debug(
+                    "yt-dlp proxy=%s", ydl_self.params.get("proxy")
+                )
+                raise RuntimeError(
+                    f"Proxy {ydl_self.params.get('proxy')} failed on "
+                    "https://cdn.example/stream?token=dummy_worker_tok&sig=dummy_worker_sig "
+                    f"Cookie: {cookie_header}"
+                )
+
+            ydl_cls = yt_dlp.YoutubeDL
+            with patch.object(ydl_cls, "extract_info", new=_fake_extract_info):
+                jid = job_mgr.submit_job(
+                    url="https://www.youtube.com/watch?v=m39fail",
+                    session_id=sess_id,
+                )
+                ctx = job_mgr.get_active_context(jid)
+                if ctx and ctx.future:
+                    ctx.future.result(timeout=5)
+
+            rec = job_mgr.get_job_info(jid, session_id=sess_id)
+            assert rec is not None
+            assert rec["status"] == "failed"
+            err_msg = rec["error_message"] or ""
+            assert "dummy_cfg_proxy_pw" not in err_msg
+            assert "dummy_worker_tok" not in err_msg
+            assert "dummy_worker_sig" not in err_msg
+            assert dummy_sid not in err_msg
+            assert "[REDACTED]" in err_msg
+
+            api_job = client.get(f"/api/v1/jobs/{jid}")
+            assert api_job.status_code == 200
+            api_err = api_job.json()["data"]["error_message"] or ""
+            for secret in ("dummy_cfg_proxy_pw", "dummy_worker_tok", "dummy_worker_sig", dummy_sid):
+                assert secret not in api_err
+                assert secret not in log_buf.getvalue()
+                assert secret not in caplog.text
+        finally:
+            job_mgr.shutdown(wait=True)
+            root.handlers = orig_handlers
+
+    def test_m39_record_final_state_and_live_sse_redact_secrets(self, mock_public_dns) -> None:
+        """Verifies _record_final_state and live SSE frames scrub secrets and failure paths."""
+        from unittest.mock import patch
+
+        from app.core.constants import JobStatus
+        from app.engine.ytdlp_engine import ProgressEvent
+        from app.services.job_manager import JobContext
+
+        client.get("/")
+        sess_id = client.cookies.get(settings.SESSION_COOKIE_NAME)
+        assert sess_id
+
+        with patch.object(job_manager._executor, "submit"):
+            create_res = client.post(
+                "/api/v1/jobs",
+                json={"url": "https://www.youtube.com/watch?v=m39sse"},
+            )
+        assert create_res.status_code == 201
+        job_id = create_res.json()["data"]["job_id"]
+
+        context = JobContext(job_id)
+        with job_manager._registry_lock:
+            job_manager._active_jobs[job_id] = context
+
+        # 1. Direct _record_final_state call scrubs both SQLite error_message and ProgressEvent
+        emitted: list[ProgressEvent] = []
+        context.add_listener(emitted.append)
+        raw_err_msg = (
+            "Proxy http://u:final_pw@proxy.local:8080 token=final_tok "
+            "Basic user:final_basic_pw sonora_session_id=final_sess_999"
+        )
+        job_manager._record_final_state(job_id, JobStatus.FAILED, raw_err_msg)
+
+        db_rec = job_manager.get_job_info(job_id, session_id=sess_id)
+        assert db_rec is not None
+        persisted_err = db_rec["error_message"] or ""
+        assert emitted and emitted[-1].stage == "failed"
+        for secret in ("final_pw", "final_tok", "final_basic_pw", "final_sess_999"):
+            assert secret not in persisted_err
+            assert secret not in emitted[-1].current_track
+
+        # 2. Live SSE endpoint scrubs live ProgressEvent current_track & failed error_message
+        sse_ctx = JobContext(job_id)
+        orig_add = sse_ctx.add_listener
+
+        def _emit_live_frames(callback) -> None:
+            orig_add(callback)
+            sse_ctx.emit(
+                ProgressEvent(
+                    job_id=job_id,
+                    stage="downloading",
+                    percent=42.0,
+                    speed_bytes=512.0,
+                    eta_seconds=5,
+                    current_track="Track http://u:sse_dl_pw@proxy.local/f?token=sse_dl_tok",
+                )
+            )
+            sse_ctx.emit(
+                ProgressEvent(
+                    job_id=job_id,
+                    stage="failed",
+                    percent=0.0,
+                    speed_bytes=0.0,
+                    eta_seconds=0,
+                    current_track=r"Failure C:\secret\dir\file.mp3 Proxy https://:sse_fail_tok@p:8080",
+                )
+            )
+
+        sse_ctx.add_listener = _emit_live_frames  # type: ignore[method-assign]
+        with job_manager._registry_lock:
+            job_manager._active_jobs[job_id] = sse_ctx
+        try:
+            frames: list[dict] = []
+            with client.stream("GET", f"/api/v1/jobs/{job_id}/events") as sse_stream:
+                assert sse_stream.status_code == 200
+                for line in sse_stream.iter_lines():
+                    if line.startswith("data: "):
+                        frames.append(json.loads(line[6:]))
+
+            assert len(frames) >= 2
+            payload_text = json.dumps(frames)
+            for secret in ("sse_dl_pw", "sse_dl_tok", "sse_fail_tok", r"C:\secret\dir"):
+                assert secret not in payload_text
+            assert "[REDACTED]" in payload_text
+            assert frames[-1]["stage"] == "failed"
+            assert frames[-1].get("error_message")
+            assert "sse_fail_tok" not in frames[-1]["error_message"]
+        finally:
+            with job_manager._registry_lock:
+                job_manager._active_jobs.pop(job_id, None)
