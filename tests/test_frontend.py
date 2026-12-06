@@ -63,11 +63,13 @@ class TestSonoraFrontendAndAnimation:
         assert response.status_code == 200
         html = response.text
 
-        # Navigation
+        # Navigation (matches Phase 6 landing sections while preserving section coverage)
         assert 'class="brand-name">SONORA</span>' in html
         assert 'href="#hero"' in html
+        assert 'href="#library"' in html
+        assert 'href="#how-it-works"' in html
+        assert 'href="#profiles"' in html
         assert 'href="#features"' in html
-        assert 'href="#sites"' in html
         assert 'href="#faq"' in html
         assert 'id="mobile-menu-btn"' in html
 
@@ -98,6 +100,9 @@ class TestSonoraFrontendAndAnimation:
         # Footer
         assert 'class="site-footer"' in html
         assert "© 2026 SONORA" in html
+        assert 'id="open-privacy-btn"' in html
+        assert 'id="open-terms-btn"' in html
+        assert 'id="open-dmca-btn"' in html
 
     def test_format_chips_and_quality_options(self) -> None:
         """Verifies presence of all approved audio formats and quality levels."""
@@ -311,3 +316,468 @@ class TestSonoraFrontendAndAnimation:
         assert "initProfileSelection" in js
         assert "selectedProfile: 'standard'" in js
         assert "profile: context.selectedProfile" in js
+
+    def test_legal_and_trust_modals_markup(self) -> None:
+        """Verifies legal and trust modals (Privacy, Terms, DMCA) have correct ARIA attributes."""
+        response = client.get("/")
+        assert response.status_code == 200
+        html = response.text
+
+        # Privacy Policy Modal
+        assert 'id="privacy-modal"' in html
+        assert 'aria-labelledby="privacy-modal-title"' in html
+        assert 'id="privacy-modal-title"' in html
+        assert 'data-close="privacy-modal"' in html
+        assert "Commitment to Privacy" in html
+
+        # Terms of Service Modal
+        assert 'id="terms-modal"' in html
+        assert 'aria-labelledby="terms-modal-title"' in html
+        assert 'id="terms-modal-title"' in html
+        assert 'data-close="terms-modal"' in html
+        assert "Acceptable Use" in html
+
+        # DMCA / Copyright Modal
+        assert 'id="dmca-modal"' in html
+        assert 'aria-labelledby="dmca-modal-title"' in html
+        assert 'id="dmca-modal-title"' in html
+        assert 'data-close="dmca-modal"' in html
+        assert "Respect for Copyright" in html
+
+        # Verify JS initializes legal modals
+        js_res = client.get("/static/js/app.js")
+        assert js_res.status_code == 200
+        js = js_res.text
+        assert "initLegalModals" in js
+        assert "openPrivacyBtn" in js
+        assert "openTermsBtn" in js
+        assert "openDmcaBtn" in js
+
+    def test_format_and_profile_selection_consistency(self) -> None:
+        """M18 regression: selecting custom formats clears default 'standard' override cleanly."""
+        html = client.get("/").text
+        js = client.get("/static/js/app.js").text
+
+        # Library profile filter supports Custom format jobs too
+        assert 'id="library-profile-filter"' in html
+        assert '<option value="custom">Custom</option>' in html
+
+        # UI controller syncs profile -> format & clears stale 'standard' lock-in
+        assert "selectFormatChip" in js
+        assert "selectProfileChip" in js
+        assert "profile: context.selectedProfile" in js
+        assert "profile: context.selectedProfile || 'standard'" not in js
+        assert "context.selectedProfile = null" in js
+        assert "syncFormatChipForProfile" in js
+
+
+def _hex_to_rgb(hex_color: str) -> tuple[float, float, float]:
+    cleaned = hex_color.strip().lstrip("#")
+    if len(cleaned) == 3:
+        cleaned = "".join(ch * 2 for ch in cleaned)
+    return (
+        int(cleaned[0:2], 16) / 255.0,
+        int(cleaned[2:4], 16) / 255.0,
+        int(cleaned[4:6], 16) / 255.0,
+    )
+
+
+def _parse_css_color(
+    raw_value: str,
+    base_rgb: tuple[float, float, float] | None = None,
+) -> tuple[float, float, float]:
+    val = raw_value.strip()
+    if val.startswith("#"):
+        return _hex_to_rgb(val)
+    if val.startswith("rgb"):
+        inner = val[val.find("(") + 1 : val.rfind(")")]
+        parts = [p.strip() for p in inner.split(",")]
+        r, g, b = (float(parts[0]) / 255.0, float(parts[1]) / 255.0, float(parts[2]) / 255.0)
+        if len(parts) == 4 and base_rgb is not None:
+            alpha = float(parts[3])
+            return (
+                r * alpha + base_rgb[0] * (1.0 - alpha),
+                g * alpha + base_rgb[1] * (1.0 - alpha),
+                b * alpha + base_rgb[2] * (1.0 - alpha),
+            )
+        return (r, g, b)
+    raise AssertionError(f"Unsupported CSS color format in contrast test: {raw_value!r}")
+
+
+def _contrast_ratio(fg: tuple[float, float, float], bg: tuple[float, float, float]) -> float:
+    def _lin(channel: float) -> float:
+        return channel / 12.92 if channel <= 0.03928 else ((channel + 0.055) / 1.055) ** 2.4
+
+    def _lum(rgb: tuple[float, float, float]) -> float:
+        return 0.2126 * _lin(rgb[0]) + 0.7152 * _lin(rgb[1]) + 0.0722 * _lin(rgb[2])
+
+    l1, l2 = _lum(fg), _lum(bg)
+    return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+
+
+def _extract_css_vars(css: str, selector_prefix: str) -> dict[str, str]:
+    import re
+
+    pattern = re.compile(re.escape(selector_prefix) + r"\s*\{([^}]*)\}", re.DOTALL)
+    match = pattern.search(css)
+    assert match is not None, f"Missing CSS block for {selector_prefix}"
+    vars_map: dict[str, str] = {}
+    for line in match.group(1).splitlines():
+        stripped = line.strip()
+        if stripped.startswith("--") and ":" in stripped:
+            name, raw_val = stripped.split(":", 1)
+            vars_map[name.strip()] = raw_val.rstrip(";").strip()
+    return vars_map
+
+
+class TestM40MobileResponsivenessAndAccessibility:
+    """M40 audit tests for responsiveness, touch targets, WCAG contrast, and keyboard/ARIA."""
+
+    def test_m40_wcag_aa_color_contrast_light_and_dark_themes(self) -> None:
+        """Verifies all foreground/background and badge tokens meet >= 4.5:1 WCAG AA contrast."""
+        import re
+
+        css = client.get("/static/css/styles.css").text
+        js = client.get("/static/js/app.js").text
+
+        light = _extract_css_vars(css, ":root")
+        dark = _extract_css_vars(css, '[data-theme="dark"]')
+
+        for theme_name, tokens in (("light", light), ("dark", dark)):
+            bg_primary = _parse_css_color(tokens["--bg-primary"])
+            bg_surface = _parse_css_color(tokens["--bg-surface"])
+            bg_elev = _parse_css_color(tokens["--bg-surface-elevated"])
+            accent_subtle = _parse_css_color(tokens["--accent-subtle"], bg_surface)
+
+            text_pairs = [
+                ("--text-primary", tokens["--text-primary"], bg_primary),
+                ("--text-primary", tokens["--text-primary"], bg_surface),
+                ("--text-secondary", tokens["--text-secondary"], bg_primary),
+                ("--text-secondary", tokens["--text-secondary"], bg_surface),
+                ("--text-secondary", tokens["--text-secondary"], bg_elev),
+                ("--text-muted", tokens["--text-muted"], bg_primary),
+                ("--text-muted", tokens["--text-muted"], bg_surface),
+                ("--accent-violet", tokens["--accent-violet"], bg_primary),
+                ("--accent-violet", tokens["--accent-violet"], bg_surface),
+                ("--accent-violet", tokens["--accent-violet"], accent_subtle),
+                (
+                    "--btn-primary-text",
+                    tokens["--btn-primary-text"],
+                    _parse_css_color(tokens["--btn-primary-bg"]),
+                ),
+                (
+                    "--btn-secondary-text",
+                    tokens["--btn-secondary-text"],
+                    _parse_css_color(tokens["--btn-secondary-bg"]),
+                ),
+                (
+                    "--error-text",
+                    tokens["--error-text"],
+                    _parse_css_color(tokens["--error-bg"], bg_surface),
+                ),
+                (
+                    "--success-text",
+                    tokens["--success-text"],
+                    _parse_css_color(tokens["--success-bg"], bg_surface),
+                ),
+                (
+                    "--warning-text",
+                    tokens["--warning-text"],
+                    _parse_css_color(tokens["--warning-bg"], bg_surface),
+                ),
+            ]
+            for label, fg_raw, bg_rgb in text_pairs:
+                ratio = _contrast_ratio(_parse_css_color(fg_raw, bg_rgb), bg_rgb)
+                assert ratio >= 4.5, (
+                    f"{theme_name} theme {label} contrast {ratio:.2f}:1 is below 4.5:1"
+                )
+
+            badge_pairs = [
+                ("--status-completed-text", "--status-completed-bg"),
+                ("--status-failed-text", "--status-failed-bg"),
+                ("--status-cancelled-text", "--status-cancelled-bg"),
+                ("--status-active-text", "--status-active-bg"),
+                ("--status-queued-text", "--status-queued-bg"),
+                ("--status-expired-text", "--status-expired-bg"),
+                ("--badge-audiophile-text", "--badge-audiophile-bg"),
+                ("--badge-standard-text", "--badge-standard-bg"),
+                ("--badge-saver-text", "--badge-saver-bg"),
+                ("--badge-video-text", "--badge-video-bg"),
+            ]
+            for fg_key, bg_key in badge_pairs:
+                assert fg_key in tokens and bg_key in tokens, (
+                    f"{theme_name} missing semantic badge token {fg_key}/{bg_key}"
+                )
+                badge_bg = _parse_css_color(tokens[bg_key], bg_surface)
+                badge_fg = _parse_css_color(tokens[fg_key], badge_bg)
+                ratio = _contrast_ratio(badge_fg, badge_bg)
+                assert ratio >= 4.5, (
+                    f"{theme_name} theme {fg_key} on {bg_key} contrast {ratio:.2f}:1 < 4.5:1"
+                )
+
+        # Ensure app.js never uses hardcoded low-contrast inline #ef4444 text
+        assert "#ef4444" not in js
+
+        # Verify UI boundary / checkbox border contrast (>= 3.0:1 WCAG 1.4.11)
+        for theme_name, tokens in (("light", light), ("dark", dark)):
+            assert "--control-border" in tokens
+            bg_surface = _parse_css_color(tokens["--bg-surface"])
+            ctrl_border = _parse_css_color(tokens["--control-border"], bg_surface)
+            border_ratio = _contrast_ratio(ctrl_border, bg_surface)
+            assert border_ratio >= 3.0, (
+                f"{theme_name} --control-border contrast {border_ratio:.2f}:1 < 3.0:1"
+            )
+
+        # Interactive inputs, selects, chips, and outlined controls must use >= 3.0:1 border tokens
+        for control_selector in (
+            ".theme-toggle-btn",
+            ".input-group",
+            ".select-field",
+            ".profile-chip",
+            ".format-chip",
+            ".media-artwork-wrapper",
+            ".btn-outline.btn-sm",
+            ".meta-input",
+            ".library-search-input",
+            ".filter-select",
+        ):
+            match = re.search(
+                re.escape(control_selector) + r"\s*\{([^}]*)\}",
+                css,
+                re.DOTALL,
+            )
+            assert match is not None, f"Missing interactive control CSS rule {control_selector}"
+            assert "var(--control-border)" in match.group(1), (
+                f"{control_selector} must use var(--control-border) for >= 3.0:1 border contrast"
+            )
+        for danger_selector in (".btn-danger-outline", ".btn-danger-outline.btn-sm"):
+            match = re.search(
+                re.escape(danger_selector) + r"\s*\{([^}]*)\}",
+                css,
+                re.DOTALL,
+            )
+            assert match is not None
+            assert "var(--error-text)" in match.group(1)
+
+        # Verify .btn-primary.btn-sm, .btn-secondary.btn-sm, .btn-outline.btn-sm, and
+        # .mode-chip.active preserve WCAG AA contrast on hover in both themes
+        assert ".btn-primary.btn-sm" in css
+        assert ".btn-primary.btn-sm:hover" in css
+        assert ".btn-secondary.btn-sm" in css
+        assert ".btn-secondary.btn-sm:hover" in css
+        assert ".btn-outline.btn-sm" in css
+        assert ".btn-outline.btn-sm:hover" in css
+        assert ".mode-chip.active:hover" in css
+        assert ".mode-chip.btn-secondary.active:hover" in css
+        for theme_name, tokens in (("light", light), ("dark", dark)):
+            bg_surface = _parse_css_color(tokens["--bg-surface"])
+            prim_hover_bg = _parse_css_color(tokens["--btn-primary-hover"], bg_surface)
+            prim_text = _parse_css_color(tokens["--btn-primary-text"], prim_hover_bg)
+            assert _contrast_ratio(prim_text, prim_hover_bg) >= 4.5, (
+                f"{theme_name} .btn-primary:hover contrast below 4.5:1"
+            )
+            sec_hover_bg = _parse_css_color(tokens["--btn-secondary-hover"], bg_surface)
+            sec_text = _parse_css_color(tokens["--btn-secondary-text"], sec_hover_bg)
+            assert _contrast_ratio(sec_text, sec_hover_bg) >= 4.5, (
+                f"{theme_name} .btn-secondary:hover contrast below 4.5:1"
+            )
+            subtle_bg = _parse_css_color(tokens["--accent-subtle"], bg_surface)
+            violet_fg = _parse_css_color(tokens["--accent-violet"], subtle_bg)
+            assert _contrast_ratio(violet_fg, subtle_bg) >= 4.5, (
+                f"{theme_name} .btn-outline/.mode-chip.active hover contrast below 4.5:1"
+            )
+
+    def test_m40_touch_targets_minimum_44px(self) -> None:
+        """Verifies interactive controls enforce >= 44x44px hit targets in styles.css."""
+        import re
+
+        css = client.get("/static/css/styles.css").text
+
+        required_44px_selectors = [
+            ".nav-link",
+            ".brand-logo",
+            ".theme-toggle-btn",
+            ".mobile-menu-btn",
+            ".icon-btn",
+            ".url-input",
+            ".clear-btn",
+            ".btn",
+            ".btn-sm",
+            ".btn-text",
+            ".btn-text-danger",
+            ".btn-text-subtle",
+            ".select-field",
+            ".filter-select",
+            ".bitrate-select",
+            ".meta-input",
+            ".profile-chip",
+            ".format-chip",
+            ".faq-question",
+            ".footer-right a",
+            ".footer-link-btn",
+            ".modal-close-btn",
+            ".clear-search-btn",
+            ".job-title-text",
+            ".job-meta-text a",
+            ".detail-item-value a",
+            ".playlist-item-row",
+            ".playlist-track-btn",
+            '.playlist-item-row input[type="checkbox"]',
+        ]
+        for selector in required_44px_selectors:
+            match = re.search(
+                re.escape(selector) + r"\s*\{([^}]*)\}",
+                css,
+                re.DOTALL,
+            )
+            assert match is not None, f"Expected CSS rule for interactive selector {selector}"
+            block = match.group(1)
+            assert "min-height: 44px" in block or "height: 44px" in block, (
+                f"{selector} must enforce >= 44px height"
+            )
+
+        # Short nav links like "FAQ" and compact icon links must also enforce >= 44px width
+        for wide_selector in (
+            ".nav-link",
+            ".job-meta-text a",
+            ".detail-item-value a",
+            '.playlist-item-row input[type="checkbox"]',
+        ):
+            match = re.search(re.escape(wide_selector) + r"\s*\{([^}]*)\}", css, re.DOTALL)
+            assert match is not None
+            block = match.group(1)
+            assert "min-width: 44px" in block or "width: 44px" in block, (
+                f"{wide_selector} must enforce >= 44px width"
+            )
+
+    def test_m40_responsive_layout_overflow_and_wrapping_guards(self) -> None:
+        """Verifies CSS prevents horizontal overflow at 360px/768px/1280px across all states."""
+        css = client.get("/static/css/styles.css").text
+
+        assert "overflow-x: clip;" in css
+        assert "html,\nbody {" in css or "html, body {" in css
+        assert "grid-template-columns: 140px minmax(0, 1fr);" in css
+        assert "grid-template-columns: minmax(0, 1fr);" in css
+        assert "@media (max-width: 480px)" in css
+        assert "@media (max-width: 640px)" in css
+        assert "@media (max-width: 900px)" in css
+        assert "@media (max-width: 1024px)" in css
+
+        # Long unbroken strings in modals, progress cards, errors, and playlist rows must wrap/clip
+        for token in (
+            ".modal-dialog {",
+            ".modal-title {",
+            ".modal-footer {",
+            ".modal-track-row {",
+            ".mini-info {",
+            ".mini-title {",
+            ".completed-title {",
+            ".error-message {",
+            ".error-icon {",
+            ".spinner-sm {",
+            ".playlist-track-btn {",
+            ".skip-link {",
+            "overflow-wrap: anywhere;",
+        ):
+            assert token in css, f"Missing responsive/utility CSS rule: {token}"
+
+        # Reduced-motion & sticky-header anchor offset coverage
+        assert "scroll-margin-top: 5rem;" in css
+        reduced_idx = css.find("@media (prefers-reduced-motion: reduce)")
+        assert reduced_idx != -1
+        reduced_block = css[reduced_idx : reduced_idx + 1200]
+        assert "scroll-behavior: auto" in reduced_block
+        assert ".spinner" in reduced_block
+        assert ".modal-dialog" in reduced_block
+        assert ".btn:active" in reduced_block
+
+    def test_m40_accessibility_landmarks_skip_link_and_aria(self) -> None:
+        """Verifies HTML provides skip link, ARIA modal attrs, landmarks, and valid media."""
+        import re
+
+        html = client.get("/").text
+
+        # Skip link + main landmark
+        assert '<a href="#main-content" class="skip-link">Skip to main content</a>' in html
+        assert '<main id="main-content" tabindex="-1">' in html
+
+        # Primary #site-nav precedes .header-actions in DOM so desktop visual order matches
+        # keyboard Tab order (mobile drawer Tab transition is handled explicitly in JS)
+        assert 'id="mobile-menu-btn"' in html
+        assert 'aria-controls="site-nav"' in html
+        assert html.find('id="site-nav"') < html.find('class="header-actions"')
+        assert 'id="nav-downloader" class="nav-link active" aria-current="location"' in html
+        assert 'id="theme-toggle"' in html and 'aria-pressed="false"' in html
+
+        # All 4 dialog modals carry aria-modal="true"
+        for modal_id in ("job-details-modal", "privacy-modal", "terms-modal", "dmca-modal"):
+            pattern = re.compile(
+                rf'<div[^>]*id="{modal_id}"[^>]*>',
+                re.IGNORECASE,
+            )
+            m = pattern.search(html)
+            assert m is not None, f"Modal #{modal_id} missing"
+            tag = m.group(0)
+            assert 'role="dialog"' in tag
+            assert 'aria-modal="true"' in tag
+            assert 'aria-hidden="true"' in tag
+
+        # Progress bar has accessible label and artwork img never starts with empty src=""
+        assert 'id="progress-bar-track"' in html
+        assert 'aria-label="Download progress"' in html
+        assert 'id="dl-artwork" src="/static/img/fallback-artwork.png"' in html
+        assert 'src=""' not in html
+
+        # Sections expose aria-labelledby referencing real heading IDs
+        for heading_id in (
+            "hero-heading",
+            "library-heading",
+            "how-heading",
+            "profiles-heading",
+            "features-heading",
+            "trust-heading",
+            "sites-heading",
+            "faq-heading",
+        ):
+            assert f'id="{heading_id}"' in html
+            assert f'aria-labelledby="{heading_id}"' in html
+
+        # Decorative icon SVGs inside interactive buttons carry aria-hidden="true"
+        assert '<svg class="sun-icon" aria-hidden="true"' in html
+        assert '<svg class="moon-icon" aria-hidden="true"' in html
+        assert '<svg class="menu-icon" aria-hidden="true"' in html
+
+    def test_m40_keyboard_navigation_focus_management_and_modals(self) -> None:
+        """Verifies keyboard radiogroup, focus trap/restore, Escape menu, and focus-visible."""
+        css = client.get("/static/css/styles.css").text
+        js = client.get("/static/js/app.js").text
+
+        # Focus-visible rings must not be silently removed on inputs/selects without wrapper/ring
+        assert ":focus-visible" in css
+        assert ".input-group:has(.url-input:focus-visible)" in css
+        assert ".meta-input:focus-visible" in css
+        assert ".filter-select:focus-visible" in css
+        assert ".select-field:focus-visible" in css
+
+        # JS wires mode radiogroup, accessible modal focus trap/restore, and Escape mobile nav
+        assert "initModeSelection" in js
+        assert "elements.modeChips" in js
+        assert "openAccessibleModal" in js
+        assert "closeAccessibleModal" in js
+        assert "lastFocusedElement" in js
+        assert "e.key === 'Tab'" in js
+        assert "closeMobileNav" in js
+        assert "aria-valuenow" in js
+        assert "aria-pressed" in js
+        assert "playlist-track-btn" in js
+        assert "detailAbortController" in js
+        assert "cancelPendingJobDetailFetch" in js
+        assert "context.inspectionMode === 'playlist'" in js
+        assert "prefers-reduced-motion: reduce" in js
+        assert "elements.modalJobFooter = document.getElementById('modal-job-footer')" in js
+        assert "elements.modalJobFooter.replaceChildren(" in js
+        assert "'inline-flex'" in js
+        assert (
+            "handleArtworkDropzoneKeydown" in js
+            or "artworkDropzone.addEventListener('keydown'" in js
+        )

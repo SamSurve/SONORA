@@ -23,6 +23,7 @@
   // Application State Context
   const context = {
     currentState: States.IDLE,
+    inspectionMode: 'auto',
     selectedProfile: 'standard',
     targetFormat: 'mp3_320',
     quality: '320',
@@ -37,6 +38,13 @@
     inspectAbortController: null,
     isInspecting: false,
     isSubmittingJob: false,
+  };
+
+  const modalState = {
+    activeModal: null,
+    lastFocusedElement: null,
+    detailRequestGeneration: 0,
+    detailAbortController: null,
   };
 
   // DOM Elements Registry
@@ -54,6 +62,7 @@
     elements.submitBtn = document.getElementById('submit-btn');
     elements.cancelInspectingBtn = document.getElementById('cancel-inspecting-btn');
     elements.downloadForm = document.getElementById('download-form');
+    elements.modeChips = document.querySelectorAll('.mode-chip');
     elements.profileChips = document.querySelectorAll('.profile-chip');
     elements.profileNote = document.getElementById('profile-note');
     elements.formatChips = document.querySelectorAll('.format-chip');
@@ -87,6 +96,7 @@
     elements.dlArtwork = document.getElementById('dl-artwork');
     elements.dlTitle = document.getElementById('dl-title');
     elements.dlStatusText = document.getElementById('dl-status-text');
+    elements.progressBarTrack = document.getElementById('progress-bar-track');
     elements.progressBarFill = document.getElementById('progress-bar-fill');
     elements.progressPercent = document.getElementById('progress-percent');
     elements.dlSpeed = document.getElementById('dl-speed');
@@ -121,6 +131,7 @@
     elements.jobDetailsModal = document.getElementById('job-details-modal');
     elements.modalJobTitle = document.getElementById('modal-job-title');
     elements.modalJobBody = document.getElementById('modal-job-body');
+    elements.modalJobFooter = document.getElementById('modal-job-footer');
     elements.modalCloseBtn = document.getElementById('modal-close-btn');
     elements.modalDismissBtn = document.getElementById('modal-dismiss-btn');
   }
@@ -144,11 +155,15 @@
   function initTheme() {
     const savedTheme = localStorage.getItem('sonora-theme') || 'light';
     document.documentElement.setAttribute('data-theme', savedTheme);
+    if (elements.themeToggle) {
+      elements.themeToggle.setAttribute('aria-pressed', savedTheme === 'dark' ? 'true' : 'false');
+    }
 
     elements.themeToggle.addEventListener('click', () => {
       const current = document.documentElement.getAttribute('data-theme');
       const next = current === 'dark' ? 'light' : 'dark';
       document.documentElement.setAttribute('data-theme', next);
+      elements.themeToggle.setAttribute('aria-pressed', next === 'dark' ? 'true' : 'false');
       localStorage.setItem('sonora-theme', next);
     });
   }
@@ -403,33 +418,53 @@
     }
   }
 
-  function initProfileSelection() {
-    if (!elements.profileChips || elements.profileChips.length === 0) return;
-    const chips = Array.from(elements.profileChips);
-    chips.forEach((chip, index) => {
+  function initRadioGroupNavigation(chips, onSelect) {
+    if (!chips || chips.length === 0) return;
+    const chipList = Array.from(chips);
+    chipList.forEach((chip, index) => {
       chip.addEventListener('click', () => {
-        selectProfileChip(chip);
+        onSelect(chip);
       });
 
       chip.addEventListener('keydown', (e) => {
         let nextIndex = null;
         if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
           e.preventDefault();
-          nextIndex = (index + 1) % chips.length;
+          nextIndex = (index + 1) % chipList.length;
         } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
           e.preventDefault();
-          nextIndex = (index - 1 + chips.length) % chips.length;
+          nextIndex = (index - 1 + chipList.length) % chipList.length;
+        } else if (e.key === 'Home') {
+          e.preventDefault();
+          nextIndex = 0;
+        } else if (e.key === 'End') {
+          e.preventDefault();
+          nextIndex = chipList.length - 1;
         } else if (e.key === ' ' || e.key === 'Enter') {
           e.preventDefault();
-          selectProfileChip(chip);
+          onSelect(chip);
           return;
         }
         if (nextIndex !== null) {
-          chips[nextIndex].focus();
-          selectProfileChip(chips[nextIndex]);
+          chipList[nextIndex].focus();
+          onSelect(chipList[nextIndex]);
         }
       });
     });
+  }
+
+  function selectModeChip(chip) {
+    if (!elements.modeChips || !chip) return;
+    setChipGroupSelection(elements.modeChips, chip);
+    context.inspectionMode = chip.getAttribute('data-mode') || 'auto';
+  }
+
+  function initModeSelection() {
+    initRadioGroupNavigation(elements.modeChips, selectModeChip);
+  }
+
+  function initProfileSelection() {
+    initRadioGroupNavigation(elements.profileChips, selectProfileChip);
   }
 
   // Format & Quality Selection Panel Handler (MED-07 Keyboard & Radio Semantics)
@@ -515,31 +550,7 @@
   }
 
   function initFormatSelection() {
-    const chips = Array.from(elements.formatChips);
-    chips.forEach((chip, index) => {
-      chip.addEventListener('click', () => {
-        selectFormatChip(chip);
-      });
-
-      chip.addEventListener('keydown', (e) => {
-        let nextIndex = null;
-        if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
-          e.preventDefault();
-          nextIndex = (index + 1) % chips.length;
-        } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
-          e.preventDefault();
-          nextIndex = (index - 1 + chips.length) % chips.length;
-        } else if (e.key === ' ' || e.key === 'Enter') {
-          e.preventDefault();
-          selectFormatChip(chip);
-          return;
-        }
-        if (nextIndex !== null) {
-          chips[nextIndex].focus();
-          selectFormatChip(chips[nextIndex]);
-        }
-      });
-    });
+    initRadioGroupNavigation(elements.formatChips, selectFormatChip);
   }
 
   // URL Input Handlers
@@ -585,7 +596,7 @@
       const response = await fetch('/api/v1/metadata', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url, is_playlist: false }),
+        body: JSON.stringify({ url, is_playlist: context.inspectionMode === 'playlist' }),
         signal: controller.signal,
       });
 
@@ -711,10 +722,11 @@
     }
 
     tracks.forEach((track) => {
-      const item = document.createElement('label');
+      const item = document.createElement('div');
       item.className = 'playlist-item-row';
       item.setAttribute('data-track-index', String(track.index));
-      if (track.index === context.activePlaylistTrackIndex) {
+      const isActive = track.index === context.activePlaylistTrackIndex;
+      if (isActive) {
         item.classList.add('selected-active');
       }
 
@@ -722,7 +734,16 @@
       checkbox.type = 'checkbox';
       checkbox.className = 'track-checkbox';
       checkbox.setAttribute('data-index', String(track.index));
+      checkbox.setAttribute(
+        'aria-label',
+        `Select track ${track.index}: ${track.title || 'Untitled Track'}`
+      );
       checkbox.checked = true;
+
+      const trackBtn = document.createElement('button');
+      trackBtn.type = 'button';
+      trackBtn.className = 'playlist-track-btn';
+      trackBtn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
 
       const trackNum = document.createElement('span');
       trackNum.className = 'track-num';
@@ -730,27 +751,25 @@
 
       const trackName = document.createElement('span');
       trackName.className = 'track-name';
-      trackName.style.cssText =
-        'flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;';
       trackName.textContent = track.title || 'Untitled Track';
 
       const trackDur = document.createElement('span');
       trackDur.className = 'track-dur';
-      trackDur.style.cssText = 'color:var(--text-muted); font-size:0.8rem;';
       trackDur.textContent = formatDuration(track.duration_seconds);
 
+      trackBtn.appendChild(trackNum);
+      trackBtn.appendChild(trackName);
+      trackBtn.appendChild(trackDur);
+
       item.appendChild(checkbox);
-      item.appendChild(trackNum);
-      item.appendChild(trackName);
-      item.appendChild(trackDur);
+      item.appendChild(trackBtn);
 
       checkbox.addEventListener('change', () => {
         updateSelectedTrackIndices();
       });
 
-      // Clicking row switches editor focus to this track
-      item.addEventListener('click', (e) => {
-        if (e.target === checkbox) return;
+      // Clicking or pressing Enter/Space on track button switches editor focus without toggling checkbox
+      trackBtn.addEventListener('click', () => {
         switchActivePlaylistTrack(track.index);
       });
 
@@ -769,13 +788,14 @@
     if (!context.metadata || !context.metadata.tracks) return;
     context.activePlaylistTrackIndex = trackIndex;
 
-    // Highlight row
+    // Highlight row and sync aria-pressed on track button
     const rows = elements.playlistList.querySelectorAll('.playlist-item-row');
     rows.forEach((r) => {
-      if (r.getAttribute('data-track-index') === String(trackIndex)) {
-        r.classList.add('selected-active');
-      } else {
-        r.classList.remove('selected-active');
+      const isSelected = r.getAttribute('data-track-index') === String(trackIndex);
+      r.classList.toggle('selected-active', isSelected);
+      const trackBtn = r.querySelector('.playlist-track-btn');
+      if (trackBtn) {
+        trackBtn.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
       }
     });
 
@@ -840,6 +860,13 @@
         }
       });
 
+      elements.artworkDropzone.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          elements.artworkFileInput.click();
+        }
+      });
+
       ['dragenter', 'dragover'].forEach((eventName) => {
         elements.artworkDropzone.addEventListener(eventName, (e) => {
           e.preventDefault();
@@ -898,7 +925,7 @@
       elements.readyArtwork.src = dataUrl;
       elements.dlArtwork.src = dataUrl;
       if (elements.resetArtworkBtn) {
-        elements.resetArtworkBtn.style.display = 'inline-block';
+        elements.resetArtworkBtn.style.display = 'inline-flex';
       }
     };
     reader.readAsDataURL(file);
@@ -1012,6 +1039,9 @@
     elements.dlStatusText.textContent = 'Enqueuing job...';
     elements.progressBarFill.style.width = '0%';
     elements.progressPercent.textContent = '0%';
+    if (elements.progressBarTrack) {
+      elements.progressBarTrack.setAttribute('aria-valuenow', '0');
+    }
 
     try {
       const payload = {
@@ -1173,8 +1203,12 @@
 
   function updateProgressUI(data) {
     const progress = Math.min(100, Math.max(0, data.progress || 0));
+    const roundedProgress = Math.round(progress);
     elements.progressBarFill.style.width = `${progress}%`;
-    elements.progressPercent.textContent = `${Math.round(progress)}%`;
+    elements.progressPercent.textContent = `${roundedProgress}%`;
+    if (elements.progressBarTrack) {
+      elements.progressBarTrack.setAttribute('aria-valuenow', String(roundedProgress));
+    }
 
     if (data.current_title) {
       elements.dlTitle.textContent = data.current_title;
@@ -1330,6 +1364,23 @@
     elements.cancelledResetBtn.addEventListener('click', resetToIdle);
   }
 
+  function closeMobileNav(returnFocus = false) {
+    if (!elements.siteNav || !elements.siteNav.classList.contains('open')) return;
+    elements.siteNav.classList.remove('open');
+    if (elements.mobileMenuBtn) {
+      elements.mobileMenuBtn.setAttribute('aria-expanded', 'false');
+      const menuIcon = elements.mobileMenuBtn.querySelector('.menu-icon');
+      const closeIcon = elements.mobileMenuBtn.querySelector('.close-icon');
+      if (menuIcon && closeIcon) {
+        menuIcon.style.display = 'block';
+        closeIcon.style.display = 'none';
+      }
+      if (returnFocus) {
+        elements.mobileMenuBtn.focus();
+      }
+    }
+  }
+
   // Navigation & Mobile Drawer Controller
   function initNavigation() {
     if (elements.mobileMenuBtn && elements.siteNav) {
@@ -1343,24 +1394,67 @@
           closeIcon.style.display = isOpen ? 'block' : 'none';
         }
       });
+
+      elements.mobileMenuBtn.addEventListener('keydown', (e) => {
+        if (
+          e.key === 'Tab' &&
+          !e.shiftKey &&
+          elements.siteNav.classList.contains('open') &&
+          elements.navLinks &&
+          elements.navLinks.length > 0
+        ) {
+          e.preventDefault();
+          elements.navLinks[0].focus();
+        }
+      });
+
+      document.addEventListener('click', (e) => {
+        if (
+          elements.siteNav.classList.contains('open') &&
+          !elements.siteNav.contains(e.target) &&
+          !elements.mobileMenuBtn.contains(e.target)
+        ) {
+          closeMobileNav(false);
+        }
+      });
+    }
+
+    if (elements.navLinks && elements.navLinks.length > 0) {
+      const firstNavLink = elements.navLinks[0];
+      const lastNavLink = elements.navLinks[elements.navLinks.length - 1];
+      firstNavLink.addEventListener('keydown', (e) => {
+        if (
+          e.key === 'Tab' &&
+          e.shiftKey &&
+          elements.siteNav &&
+          elements.siteNav.classList.contains('open') &&
+          elements.mobileMenuBtn
+        ) {
+          e.preventDefault();
+          elements.mobileMenuBtn.focus();
+        }
+      });
+      lastNavLink.addEventListener('keydown', (e) => {
+        if (
+          e.key === 'Tab' &&
+          !e.shiftKey &&
+          elements.siteNav &&
+          elements.siteNav.classList.contains('open')
+        ) {
+          closeMobileNav(false);
+        }
+      });
     }
 
     elements.navLinks.forEach((link) => {
       link.addEventListener('click', () => {
-        elements.navLinks.forEach((l) => l.classList.remove('active'));
+        elements.navLinks.forEach((l) => {
+          l.classList.remove('active');
+          l.removeAttribute('aria-current');
+        });
         link.classList.add('active');
-        if (elements.siteNav && elements.siteNav.classList.contains('open')) {
-          elements.siteNav.classList.remove('open');
-          if (elements.mobileMenuBtn) {
-            elements.mobileMenuBtn.setAttribute('aria-expanded', 'false');
-            const menuIcon = elements.mobileMenuBtn.querySelector('.menu-icon');
-            const closeIcon = elements.mobileMenuBtn.querySelector('.close-icon');
-            if (menuIcon && closeIcon) {
-              menuIcon.style.display = 'block';
-              closeIcon.style.display = 'none';
-            }
-          }
-        }
+        link.setAttribute('aria-current', 'location');
+        closeMobileNav(false);
       });
     });
 
@@ -1376,8 +1470,10 @@
           elements.navLinks.forEach((l) => {
             if (l.getAttribute('href') === `#${sectionId}`) {
               l.classList.add('active');
+              l.setAttribute('aria-current', 'location');
             } else {
               l.classList.remove('active');
+              l.removeAttribute('aria-current');
             }
           });
         }
@@ -1556,9 +1652,7 @@
         const errRow = document.createElement('tr');
         const errCell = document.createElement('td');
         errCell.colSpan = 6;
-        errCell.className = 'text-center';
-        errCell.style.padding = '2rem';
-        errCell.style.color = '#ef4444';
+        errCell.className = 'text-center library-error-cell';
         errCell.textContent = 'Failed to load library history. Please try refreshing.';
         errRow.appendChild(errCell);
         elements.libraryTbody.replaceChildren(errRow);
@@ -1812,12 +1906,96 @@
     return item;
   }
 
+  function getFocusableModalElements(modal) {
+    if (!modal) return [];
+    const selector = [
+      'a[href]',
+      'button:not([disabled])',
+      'input:not([disabled]):not([type="hidden"])',
+      'select:not([disabled])',
+      'textarea:not([disabled])',
+      '[tabindex]:not([tabindex="-1"])',
+    ].join(', ');
+    return Array.from(modal.querySelectorAll(selector)).filter((el) => {
+      const style = window.getComputedStyle(el);
+      return style.display !== 'none' && style.visibility !== 'hidden' && el.offsetParent !== null;
+    });
+  }
+
+  function openAccessibleModal(modal, preferredFocusEl = null) {
+    if (!modal) return;
+    if (!modalState.activeModal) {
+      const activeEl = document.activeElement;
+      if (activeEl instanceof HTMLElement) {
+        modalState.lastFocusedElement = activeEl;
+      }
+    }
+    modalState.activeModal = modal;
+    modal.classList.add('active');
+    modal.setAttribute('aria-hidden', 'false');
+    document.body.style.overflow = 'hidden';
+
+    const focusables = getFocusableModalElements(modal);
+    const target =
+      preferredFocusEl && focusables.includes(preferredFocusEl)
+        ? preferredFocusEl
+        : focusables[0];
+    if (target) {
+      target.focus();
+    }
+  }
+
+  function cancelPendingJobDetailFetch() {
+    modalState.detailRequestGeneration += 1;
+    if (modalState.detailAbortController) {
+      modalState.detailAbortController.abort();
+      modalState.detailAbortController = null;
+    }
+  }
+
+  function closeAccessibleModal(modal) {
+    if (!modal) return;
+    if (modal === elements.jobDetailsModal) {
+      cancelPendingJobDetailFetch();
+    }
+    modal.classList.remove('active');
+    modal.setAttribute('aria-hidden', 'true');
+    if (modalState.activeModal === modal) {
+      modalState.activeModal = null;
+    }
+    if (!document.querySelector('.modal-backdrop.active')) {
+      document.body.style.overflow = '';
+      if (modalState.lastFocusedElement && modalState.lastFocusedElement.isConnected) {
+        modalState.lastFocusedElement.focus();
+      }
+      modalState.lastFocusedElement = null;
+    }
+  }
+
+  function createModalCloseButton(id = 'modal-dismiss-btn-dyn') {
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.id = id;
+    closeBtn.className = 'btn btn-secondary';
+    closeBtn.textContent = 'Close';
+    closeBtn.addEventListener('click', closeJobDetailsModal);
+    return closeBtn;
+  }
+
   async function showJobDetailsModal(jobId) {
     if (!elements.jobDetailsModal || !elements.modalJobBody) return;
 
-    elements.jobDetailsModal.classList.add('active');
-    elements.jobDetailsModal.setAttribute('aria-hidden', 'false');
+    cancelPendingJobDetailFetch();
+    const requestGeneration = modalState.detailRequestGeneration;
+    const abortController = new AbortController();
+    modalState.detailAbortController = abortController;
+
+    openAccessibleModal(elements.jobDetailsModal, elements.modalCloseBtn);
     elements.modalJobTitle.textContent = 'Loading Job Details...';
+
+    if (elements.modalJobFooter) {
+      elements.modalJobFooter.replaceChildren(createModalCloseButton());
+    }
 
     const loadingWrap = document.createElement('div');
     loadingWrap.style.padding = '2rem';
@@ -1828,9 +2006,18 @@
     elements.modalJobBody.replaceChildren(loadingWrap);
 
     try {
-      const res = await fetch(`/api/v1/jobs/${encodeURIComponent(jobId)}`);
+      const res = await fetch(`/api/v1/jobs/${encodeURIComponent(jobId)}`, {
+        signal: abortController.signal,
+      });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = await res.json();
+      if (
+        requestGeneration !== modalState.detailRequestGeneration ||
+        abortController.signal.aborted ||
+        modalState.activeModal !== elements.jobDetailsModal
+      ) {
+        return;
+      }
       const job = json.data;
       if (!job) throw new Error('No job data returned');
 
@@ -1903,12 +2090,7 @@
 
       if (job.error_message) {
         const errBanner = document.createElement('div');
-        errBanner.style.padding = '0.75rem';
-        errBanner.style.borderRadius = 'var(--radius-sm)';
-        errBanner.style.background = 'rgba(239,68,68,0.1)';
-        errBanner.style.border = '1px solid rgba(239,68,68,0.3)';
-        errBanner.style.color = '#ef4444';
-        errBanner.style.fontSize = '0.82rem';
+        errBanner.className = 'modal-error-banner';
 
         const errLabel = document.createElement('strong');
         errLabel.textContent = 'Error: ';
@@ -1977,29 +2159,34 @@
           });
           elements.modalJobFooter.appendChild(deleteBtn);
         }
-        const dynClose = document.createElement('button');
-        dynClose.type = 'button';
-        dynClose.id = 'modal-dismiss-btn-dyn';
-        dynClose.className = 'btn btn-secondary';
-        dynClose.textContent = 'Close';
-        dynClose.addEventListener('click', closeJobDetailsModal);
-        elements.modalJobFooter.appendChild(dynClose);
+        elements.modalJobFooter.appendChild(createModalCloseButton());
       }
     } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      if (
+        requestGeneration !== modalState.detailRequestGeneration ||
+        modalState.activeModal !== elements.jobDetailsModal
+      ) {
+        return;
+      }
       console.error('Failed to load job details:', err);
+      elements.modalJobTitle.textContent = 'Job Details Unavailable';
+      if (elements.modalJobFooter) {
+        elements.modalJobFooter.replaceChildren(createModalCloseButton());
+      }
       const modalErr = document.createElement('div');
-      modalErr.style.color = '#ef4444';
-      modalErr.style.padding = '1rem';
+      modalErr.className = 'modal-error-banner';
       modalErr.textContent = 'Failed to load job details.';
       elements.modalJobBody.replaceChildren(modalErr);
+    } finally {
+      if (modalState.detailAbortController === abortController) {
+        modalState.detailAbortController = null;
+      }
     }
   }
 
   function closeJobDetailsModal() {
-    if (elements.jobDetailsModal) {
-      elements.jobDetailsModal.classList.remove('active');
-      elements.jobDetailsModal.setAttribute('aria-hidden', 'true');
-    }
+    closeAccessibleModal(elements.jobDetailsModal);
   }
 
   async function retryJob(jobId, btnEl) {
@@ -2029,8 +2216,13 @@
         }
         elements.progressBarFill.style.width = '0%';
         elements.progressPercent.textContent = '0%';
+        if (elements.progressBarTrack) {
+          elements.progressBarTrack.setAttribute('aria-valuenow', '0');
+        }
         connectSSE(newJob.id);
-        window.scrollTo({ top: 0, behavior: 'smooth' });
+        const prefersReducedMotion =
+          window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        window.scrollTo({ top: 0, behavior: prefersReducedMotion ? 'auto' : 'smooth' });
       }
     } catch (err) {
       console.error('Error retrying job:', err);
@@ -2070,6 +2262,7 @@
         return;
       }
 
+      const shouldRestoreFocus = Boolean(options.closeModal || btnEl);
       if (options.closeModal) {
         closeJobDetailsModal();
       }
@@ -2078,6 +2271,18 @@
       }
       showLibraryFeedback('Deleted job and removed stored files.', false);
       await fetchLibraryJobs();
+      if (
+        shouldRestoreFocus &&
+        (!document.activeElement ||
+          document.activeElement === document.body ||
+          !document.activeElement.isConnected)
+      ) {
+        if (elements.libraryFeedback && elements.libraryFeedback.style.display !== 'none') {
+          elements.libraryFeedback.focus();
+        } else if (elements.librarySearch) {
+          elements.librarySearch.focus();
+        }
+      }
     } catch (err) {
       console.error('Error deleting job:', err);
       showLibraryFeedback('Network error while deleting job. Please try again.', true);
@@ -2168,7 +2373,7 @@
     elements.librarySearch.addEventListener('input', () => {
       const query = elements.librarySearch.value.trim();
       if (elements.libraryClearSearch) {
-        elements.libraryClearSearch.style.display = query ? 'block' : 'none';
+        elements.libraryClearSearch.style.display = query ? 'inline-flex' : 'none';
       }
       libraryState.debouncedSearch(query);
     });
@@ -2251,13 +2456,6 @@
     if (elements.modalDismissBtn) {
       elements.modalDismissBtn.addEventListener('click', closeJobDetailsModal);
     }
-    if (elements.jobDetailsModal) {
-      elements.jobDetailsModal.addEventListener('click', (e) => {
-        if (e.target === elements.jobDetailsModal) {
-          closeJobDetailsModal();
-        }
-      });
-    }
 
     // Initial load
     fetchLibraryJobs();
@@ -2268,34 +2466,25 @@
   // =========================================================================
 
   function initLegalModals() {
-    function openModal(modalId) {
-      const modal = document.getElementById(modalId);
-      if (modal) {
-        modal.classList.add('active');
-        modal.setAttribute('aria-hidden', 'false');
-      }
-    }
-
-    function closeModal(modal) {
-      if (modal) {
-        modal.classList.remove('active');
-        modal.setAttribute('aria-hidden', 'true');
-      }
-    }
-
     const openPrivacyBtn = document.getElementById('open-privacy-btn');
     if (openPrivacyBtn) {
-      openPrivacyBtn.addEventListener('click', () => openModal('privacy-modal'));
+      openPrivacyBtn.addEventListener('click', () => {
+        openAccessibleModal(document.getElementById('privacy-modal'));
+      });
     }
 
     const openTermsBtn = document.getElementById('open-terms-btn');
     if (openTermsBtn) {
-      openTermsBtn.addEventListener('click', () => openModal('terms-modal'));
+      openTermsBtn.addEventListener('click', () => {
+        openAccessibleModal(document.getElementById('terms-modal'));
+      });
     }
 
     const openDmcaBtn = document.getElementById('open-dmca-btn');
     if (openDmcaBtn) {
-      openDmcaBtn.addEventListener('click', () => openModal('dmca-modal'));
+      openDmcaBtn.addEventListener('click', () => {
+        openAccessibleModal(document.getElementById('dmca-modal'));
+      });
     }
 
     // Generic data-close handler
@@ -2303,26 +2492,51 @@
       btn.addEventListener('click', () => {
         const modalId = btn.getAttribute('data-close');
         if (modalId) {
-          closeModal(document.getElementById(modalId));
+          closeAccessibleModal(document.getElementById(modalId));
         }
       });
     });
 
-    // Close on backdrop click
+    // Close on backdrop click for all modals
     document.querySelectorAll('.modal-backdrop').forEach((modal) => {
       modal.addEventListener('click', (e) => {
         if (e.target === modal) {
-          closeModal(modal);
+          closeAccessibleModal(modal);
         }
       });
     });
 
-    // Escape key listener for any open modal
+    // Keyboard Trap (Tab / Shift+Tab) & Escape dismissal for modals and mobile nav
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
-        document.querySelectorAll('.modal-backdrop.active').forEach((modal) => {
-          closeModal(modal);
-        });
+        const activeModals = document.querySelectorAll('.modal-backdrop.active');
+        if (activeModals.length > 0) {
+          activeModals.forEach((modal) => closeAccessibleModal(modal));
+          return;
+        }
+        if (elements.siteNav && elements.siteNav.classList.contains('open')) {
+          closeMobileNav(true);
+        }
+        return;
+      }
+
+      if (e.key === 'Tab' && modalState.activeModal) {
+        const focusables = getFocusableModalElements(modalState.activeModal);
+        if (focusables.length === 0) return;
+        const firstEl = focusables[0];
+        const lastEl = focusables[focusables.length - 1];
+        if (e.shiftKey) {
+          if (document.activeElement === firstEl || !modalState.activeModal.contains(document.activeElement)) {
+            e.preventDefault();
+            lastEl.focus();
+          }
+        } else if (
+          document.activeElement === lastEl ||
+          !modalState.activeModal.contains(document.activeElement)
+        ) {
+          e.preventDefault();
+          firstEl.focus();
+        }
       }
     });
   }
@@ -2333,6 +2547,7 @@
     initTheme();
     initStartupAnimation();
     initNavigation();
+    initModeSelection();
     initProfileSelection();
     initFormatSelection();
     initBitrateSelection();
