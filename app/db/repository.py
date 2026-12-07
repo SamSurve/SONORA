@@ -41,6 +41,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     eta INTEGER NOT NULL DEFAULT 0,
     file_path TEXT,
     file_size INTEGER,
+    downloaded_bytes INTEGER,
+    total_bytes INTEGER,
     error_message TEXT,
     session_id TEXT,
     artist TEXT,
@@ -113,6 +115,10 @@ def init_db(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE jobs ADD COLUMN reserved_bytes INTEGER NOT NULL DEFAULT 0;"
         )
+    if "downloaded_bytes" not in job_columns:
+        conn.execute("ALTER TABLE jobs ADD COLUMN downloaded_bytes INTEGER;")
+    if "total_bytes" not in job_columns:
+        conn.execute("ALTER TABLE jobs ADD COLUMN total_bytes INTEGER;")
 
     # Check for missing columns on tracks in existing databases and migrate idempotently
     track_cursor = conn.execute("PRAGMA table_info(tracks);")
@@ -233,6 +239,8 @@ def update_job_status(
     eta: int | None = None,
     file_path: str | None = None,
     file_size: int | None = None,
+    downloaded_bytes: int | None = None,
+    total_bytes: int | None = None,
     error_message: str | None = None,
     artist: str | None = None,
     album: str | None = None,
@@ -259,6 +267,12 @@ def update_job_status(
     if file_size is not None:
         fields.append("file_size = ?")
         params.append(file_size)
+    if downloaded_bytes is not None:
+        fields.append("downloaded_bytes = ?")
+        params.append(downloaded_bytes)
+    if total_bytes is not None:
+        fields.append("total_bytes = ?")
+        params.append(total_bytes)
     if error_message is not None:
         fields.append("error_message = ?")
         params.append(error_message)
@@ -455,7 +469,8 @@ def _build_paginated_library_query(
     _select_prefix = (
         "SELECT "
         "j.id, j.url, j.title, j.format, j.quality, j.profile, j.is_playlist, "
-        "j.status, j.progress, j.speed, j.eta, j.file_path, j.file_size, "
+        "j.status, j.progress, j.speed, j.eta, j.downloaded_bytes, j.total_bytes, "
+        "j.file_path, j.file_size, "
         "j.error_message, j.artist, j.album, j.duration_seconds, j.media_type, "
         "j.created_at, j.completed_at, j.expires_at, "
         "(SELECT COUNT(*) FROM tracks t WHERE t.job_id = j.id) AS track_count "
@@ -545,6 +560,26 @@ def count_active_jobs_for_session(conn: sqlite3.Connection, session_id: str) -> 
     )
     row = cursor.fetchone()
     return int(row[0]) if row else 0
+
+
+def count_queued_jobs(conn: sqlite3.Connection) -> int:
+    """Counts globally queued jobs waiting for worker execution (M30)."""
+    cursor = conn.execute("SELECT COUNT(*) FROM jobs WHERE status = 'queued'")
+    row = cursor.fetchone()
+    return int(row[0]) if row else 0
+
+
+def get_queued_job_positions(conn: sqlite3.Connection) -> dict[str, int]:
+    """Returns 1-based FIFO queue positions for all currently queued jobs ordered by submission."""
+    cursor = conn.execute(
+        "SELECT id FROM jobs WHERE status = 'queued' ORDER BY created_at ASC, rowid ASC"
+    )
+    return {str(row[0]): idx for idx, row in enumerate(cursor.fetchall(), start=1)}
+
+
+def get_job_queue_position(conn: sqlite3.Connection, job_id: str) -> int | None:
+    """Returns the 1-based FIFO queue position of job_id if currently queued, else None."""
+    return get_queued_job_positions(conn).get(job_id)
 
 
 def _is_timestamp_expired(expires_at_raw: Any, now_dt: datetime) -> bool:

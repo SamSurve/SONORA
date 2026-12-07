@@ -776,6 +776,41 @@ body {
   padding: 0.55rem 0.65rem;
 }
 
+.dl-tracks-progress {
+  margin: 0.85rem 0;
+  max-height: 180px;
+  overflow-y: auto;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  background: var(--bg-primary);
+  padding: 0.4rem 0.6rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.dl-track-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.8rem;
+  padding: 0.25rem 0;
+  border-bottom: 1px solid var(--border-color);
+}
+
+.dl-track-row:last-child {
+  border-bottom: none;
+}
+
+.dl-track-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* Download Profile Selection Panel */
 .profile-selection-panel {
   margin-top: 1.5rem;
@@ -2563,6 +2598,97 @@ body {
   }
 }
 
+/* Multi-Job Active Queue & Downloads Tray (M31) */
+.active-jobs-tray {
+  margin-top: 1.5rem;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  padding: 1.1rem 1.25rem;
+  box-shadow: var(--shadow-sm);
+}
+
+.active-jobs-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-bottom: 0.85rem;
+}
+
+.active-jobs-title-group {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.active-jobs-heading {
+  font-size: 1rem;
+  font-weight: 700;
+  margin: 0;
+}
+
+.active-jobs-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 0.85rem;
+}
+
+.active-job-card {
+  background-color: var(--bg-primary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  padding: 0.9rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  min-width: 0;
+}
+
+.active-job-card.is-focused {
+  border-color: var(--accent-violet);
+}
+
+.active-job-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.active-job-title {
+  font-weight: 600;
+  font-size: 0.9rem;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.active-job-meta {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.active-job-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-top: 0.25rem;
+}
+
+.active-job-actions .btn,
+.active-job-actions a.btn {
+  min-height: 44px;
+}
+
 @media (max-width: 480px) {
   .container {
     padding: 0 1rem;
@@ -2610,6 +2736,9 @@ body {
   }
   .modal-footer .btn {
     width: 100%;
+  }
+  .active-jobs-list {
+    grid-template-columns: minmax(0, 1fr);
   }
   .trust-banner {
     padding: 1.5rem 1.15rem;

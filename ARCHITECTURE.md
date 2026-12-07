@@ -1,6 +1,6 @@
 # SONORA — System Architecture
 
-**Document Status:** Reflects the **actual codebase** at `E:\MUSIC DOWNLODER` as of 2026-12-07 (`master` at `f5350aa` M40 plus `M41–M45` Batch 06 working-tree updates), explicitly distinguishing **Current Implementation**, **Resolved vs. Remaining Architectural Limitations**, and **Pending / Deferred Phase B Work**.  
+**Document Status:** Reflects the **actual codebase** at `E:\MUSIC DOWNLODER` as of 2026-12-07 (`origin/master` at `dcc4f3b` M41–M45 plus completed working-tree Phase B milestones `M21, M22, M23, M25, M26, M29, M30, M31`).
 **Legacy Note:** Several internal modules, settings, and `data/auralis.db` retain the earlier project identifier `Auralis` while user-facing endpoints, templates, and containers identify the application as **SONORA** (`v3.0.0` in [app/main.py](app/main.py)).
 
 ---
@@ -107,10 +107,12 @@ Mounted under prefix `/api/v1`:
 | Method & Path | Handler | Auth / Limit | Responsibility |
 |---|---|---|---|
 | `POST /api/v1/metadata` | `inspect_metadata` | Session + `metadata_rate_limiter` + `CircuitBreaker` | Runs `extract_metadata()` in asyncio threadpool (`503` + `Retry-After` if breaker open). |
-| `POST /api/v1/jobs` | `create_download_job` | Session + `RateLimiter` + `CircuitBreaker` | Rejects empty `selected_indices` (`400`), enforces disk reservation/session quota (`507`), delegates to `job_manager.submit_job()`, returns `201`. |
-| `GET /api/v1/jobs` | `list_download_jobs` | Session cookie | Paginated (`page_size` capped `1..100`), filters by `status`, `profile`, `media_type`, `q`, `session_id`; redacts `file_path`. |
-| `GET /api/v1/jobs/{job_id}` | `get_job_status` | Session cookie (`404` if mismatch) | Returns formatted job dict plus ordered `tracks` array. |
-| `POST /api/v1/jobs/{job_id}/retry` | `retry_job_execution` | Session + `RateLimiter` + `CircuitBreaker` | Rejects active jobs (`400`), enforces `CircuitBreaker` (`503`), submits a **new** job with prior parameters. |
+| `POST /api/v1/jobs` | `create_download_job` | Session + `RateLimiter` + `CircuitBreaker` + Queue Caps | Rejects empty `selected_indices` (`400`), enforces disk reservation/session quota (`507`) & `MAX_QUEUED_JOBS`/`MAX_ACTIVE_JOBS_PER_SESSION` (`429 QUEUE_FULL`), returns `201` with `queue_position`. |
+| `POST /api/v1/uploads/jobs` | `create_upload_conversion_job` | Session + `RateLimiter` + Queue Caps + `CircuitBreaker` | Streams user-owned media in `64 KiB` chunks (`MAX_UPLOAD_BYTES` `413`), verifies magic bytes & FFmpeg stream probe (`400`), enqueues conversion/remux job (`201`). |
+| `GET /api/v1/jobs` | `list_download_jobs` | Session cookie | Paginated (`page_size` capped `1..100`), filters by `status`, `profile`, `media_type`, `q`, `session_id`; attaches `queue_position` & byte telemetry, redacts `file_path`. |
+| `GET /api/v1/jobs/{job_id}` | `get_job_status` | Session cookie (`404` if mismatch) | Returns formatted job dict (`queue_position`, `downloaded_bytes`, `total_bytes`, track summary counts) plus ordered `tracks` array. |
+| `POST /api/v1/jobs/{job_id}/tracks/{track_index}/retry` | `retry_single_track_execution` | Session + `RateLimiter` + `CircuitBreaker` | Retries only the targeted `failed` playlist track and atomically merges it into the existing archive via `merge_track_into_archive()`. |
+| `POST /api/v1/jobs/{job_id}/retry` | `retry_job_execution` | Session + `RateLimiter` + `CircuitBreaker` | Rejects active jobs (`400`), enforces `CircuitBreaker` (`503`) & queue limits (`429`), submits a **new** job with prior parameters (including video container/resolution). |
 | `POST /api/v1/jobs/{job_id}/cancel` | `cancel_job_execution` | Session cookie (`404` if mismatch) | Calls `job_manager.cancel_job(job_id)`. |
 | `DELETE /api/v1/jobs/{job_id}` | `delete_job_entry` | Session cookie (`404`/`409`) | Refuses active/cancelling jobs (`409`), deletes DB job/tracks and reclaims temp + completed files. |
 | `DELETE /api/v1/jobs` | `bulk_delete_jobs` | Session cookie | Bulk terminal cleanup (`completed`/`failed`/`cancelled`/`expired`) for calling session. |
@@ -160,7 +162,7 @@ flowchart TD
 - **Engine & Concurrency Settings:** SQLite via stdlib `sqlite3` with `isolation_level=None` (explicit transactions), `PRAGMA journal_mode = WAL;`, `PRAGMA synchronous = NORMAL;`, `PRAGMA foreign_keys = ON;`, and `PRAGMA busy_timeout = 5000;`.
 - **Schema Initialization & Migrations:** `_INITIALIZED_DATABASES` in-memory cache + `threading.RLock` ensures `repository.init_db(conn)` runs once per canonical path; inspects `PRAGMA table_info(jobs)` and `PRAGMA table_info(tracks)` to run idempotent `ALTER TABLE` migrations before creating session-indexed views.
 - **Tables & Indexes (`data/auralis.db`):**
-  - `jobs`: `id` (PK), `url`, `title`, `format`, `quality`, `profile`, `is_playlist`, `status`, `progress`, `speed`, `eta`, `file_path`, `file_size`, `error_message`, `session_id`, `artist`, `album`, `duration_seconds`, `media_type`, `reserved_bytes`, `created_at`, `completed_at`, `expires_at`. Indexes: `idx_jobs_status`, `idx_jobs_created_at`, `idx_jobs_expires_at`, `idx_jobs_session_id`, `idx_jobs_session_created`, `idx_jobs_session_status_created`, `idx_jobs_status_expires`.
+  - `jobs`: `id` (PK), `url`, `title`, `format`, `quality`, `profile`, `is_playlist`, `status`, `progress`, `speed`, `eta`, `file_path`, `file_size`, `downloaded_bytes`, `total_bytes`, `error_message`, `session_id`, `artist`, `album`, `duration_seconds`, `media_type`, `reserved_bytes`, `created_at`, `completed_at`, `expires_at`. Indexes: `idx_jobs_status`, `idx_jobs_created_at`, `idx_jobs_expires_at`, `idx_jobs_session_id`, `idx_jobs_session_created`, `idx_jobs_session_status_created`, `idx_jobs_status_expires`.
   - `tracks`: `id` (PK AUTOINCREMENT), `job_id` (FK -> `jobs.id` `ON DELETE CASCADE`), `track_index`, `track_title`, `duration`, `status`, `error_message`, plus `UNIQUE(job_id, track_index)` and `idx_tracks_job_id`, `idx_tracks_job_track`.
 - **Read/Write Separation:** `get_db_read()` opens autocommit read connections without write reservation; `get_db_write()` acquires `BEGIN IMMEDIATE;` with up to 5 exponential-backoff retries (`+ random.uniform(0.005, 0.02)`) on `SQLITE_BUSY`. `list_jobs_paginated()` uses compile-time constant filters and a correlated subquery for track count to avoid full-table scans and temp B-tree sorts.
 - **Progress Write Coalescing:** Volatile SSE telemetry fires immediately on every progress hook, while SQLite `update_job_status()` only persists when `(time_delta >= 1.5s and percent_delta >= 1.0%)` or `percent_delta >= 5.0%` or `percent >= 99.0%`.
@@ -175,7 +177,7 @@ flowchart TD
 ### 1.7 Frontend Structure (`app/static/`)
 
 - **Assets:** `index.html`, `css/styles.css`, `js/app.js`, `img/favicon.svg`, `img/fallback-artwork.png`.
-- **UI State Machine (`app.js:13-21`):** `IDLE` (URL form + Batch 2 `#mode-selection-panel`, `#upload-media-panel`, and `#video-options-panel` markup) -> `INSPECTING` (15s `AbortController` + Cancel Inspection button) -> `READY` (Profile + Format chips, Metadata/Artwork editor, Playlist checklist) -> `DOWNLOADING` (SSE/poll metrics + Cancel) -> `COMPLETED` / `FAILED` / `CANCELLED`.
+- **UI State Machine (`app.js:13-21`):** `IDLE` (URL form + `#mode-selection-panel`, `#upload-media-panel`, and `#video-options-panel`) -> `INSPECTING` (15s `AbortController` + Cancel Inspection button) -> `READY` (Profile + Format/Video chips, Metadata/Artwork editor, Playlist checklist) -> `DOWNLOADING` (SSE/poll metrics + live per-track progress + `Queue Another` + Cancel) -> `COMPLETED` / `FAILED` / `CANCELLED`, plus `#active-jobs-tray` (`activeJobs` `Map`) running independent per-job `EventSource`/polling lifecycles simultaneously.
 - **Library Controller (`app.js:1360-1750`):** Paginated (`pageSize=15`) library table calling `GET /api/v1/jobs` with 250ms debounced search, `AbortController` request supersession, `searchGeneration` stale-response guard, details modal (`GET /api/v1/jobs/{id}`), and retry action (`POST /api/v1/jobs/{id}/retry`).
 
 ### 1.8 Security Boundaries & Storage Isolation
@@ -201,25 +203,25 @@ Preserved unmodified (verified by `tests/test_preservation.py` SHA256 checks): [
 
 1. **Runtime `yt-dlp` SSRF Protection (`app/engine/ytdlp_engine.py`) — RESOLVED (`M16`):**
    - Active `install_ssrf_redirect_protection()` hooks wrap `RequestDirector.send`, `UrllibRH`, `YtdlpRedirectHandler`, `RequestsRH`, `RequestsSession`, scoped `urllib3` pools (`safe_create_connection()`), and `FFmpegFD` (`_validate_ffmpeg_fd_input()`, `"cachedir": False`).
-2. **Missing `-protocol_whitelist` on Direct FFmpeg Calls (`audio_tagger.py`, `job_manager.py`) — PARTIALLY RESOLVED:**
-   - `ytdlp_engine.py` `_SAFE_FFMPEG_POSTPROCESSOR_ARGS` passes `-protocol_whitelist file,pipe` and `_validate_ffmpeg_fd_input()` blocks remote manifests, while direct FFmpeg CLI invocations in `audio_tagger.convert_audio()` and `job_manager.py` AAC copy pass validated local file paths only without explicit `-protocol_whitelist` flags (`M22` partial).
-3. **Profile vs. Format Selection & Strict Validation — RESOLVED (`M18–M20`):**
-   - `job_manager.resolve_profile_and_format()`, `constants.parse_and_validate_audio_target()`, `audio_tagger.convert_audio()`, `metadata_service`, and `endpoints.py` MIME delivery resolve explicit codecs (`mp3`, `m4a`, `aac`, `flac`, `wav`, `opus`, `ogg`) without overriding to `MP3 320k` and return `HTTP 400` on invalid pairs.
-4. **Playlist Inspection & Multi-Mode UI Wiring — RESOLVED (`M24`) / PARTIAL (`M21`, `M23`, `M25–M31`):**
-   - Explicit `auto`/`single`/`playlist` mode toggle (`M24`) is wired end-to-end; `#upload-media-panel` & `#video-options-panel` markup exist in `index.html`, while end-to-end UI container/resolution wiring (`M21`), `POST /api/v1/uploads/jobs` (`M23`, `.venv` `python-multipart 0.0.34` now satisfies `>=0.0.20`), per-track retry endpoints (`M26`), and multi-job queue tray (`M25`/`M30`/`M31`) remain deferred.
+2. **FFmpeg Protocol Whitelisting & Remux Safety (`audio_tagger.py`, `job_manager.py`) — RESOLVED (`M22`):**
+   - `ytdlp_engine.py`, `audio_tagger.convert_audio()`, `audio_tagger.probe_media_info_with_ffmpeg()`, `audio_tagger.remux_or_convert_video()`, and `job_manager.py` AAC copy all validate local input paths via `_validate_local_ffmpeg_input()` and pass `-nostdin -protocol_whitelist file,pipe` directly to FFmpeg, preserving SAR/DAR and rejecting resolution upscaling.
+3. **Profile, Format, Video Container & Upload Conversion — RESOLVED (`M18–M21`, `M23`):**
+   - `job_manager.resolve_format_and_profile()`, `parse_and_validate_audio_target()`, `parse_and_validate_video_target()`, `audio_tagger`, `submit_upload_job()`, and `endpoints.py` support all 7 audio codecs, video containers (`mp4`, `mkv`, `webm` with `360p`–`2160p` height capping), and `POST /api/v1/uploads/jobs` without silent fallback.
+4. **Playlist Inspection, Per-Track Retry, Telemetry, Queue Limits & Multi-Job UI — RESOLVED (`M24–M26`, `M29–M31`):**
+   - Explicit `auto`/`single`/`playlist` mode toggle (`M24`), live per-track SQLite/SSE progress (`M25`), canonical index matching + `POST /api/v1/jobs/{job_id}/tracks/{track_index}/retry` + `merge_track_into_archive()` (`M26`), byte/speed/ETA/file-size telemetry (`M29`), FIFO `queue_position` & `429 QUEUE_FULL` (`M30`), and `#active-jobs-tray` concurrent job manager (`M31`) are wired and verified.
 5. **Library Retry JS, Session Deletion, & Pure-DOM XSS Hardening — RESOLVED (`M32`, `M35`, `M38`, `M40`):**
-   - `retryJob()` calls `connectSSE()`, `cancelDownload()` handles errors cleanly, `DELETE /api/v1/jobs/{id}` enforces session isolation and `409` active guards, and Library/Modal views render purely with `document.createElement()` + `textContent`. Verified across `360x800` & `1280x800` in headless Chrome CDP (`M41`).
+   - `retryJob()` calls `connectSSE()`, `cancelDownload()` handles errors truthfully, `DELETE /api/v1/jobs/{id}` enforces session isolation and `409` active guards, and all dynamic UI views render purely via `document.createElement()` + `textContent`. Verified across `360x800` & `1280x800` in headless Chrome CDP (`M31`, `M41`).
 6. **Endpoint Throttling, Non-Mutating `/readyz`, Per-Session Quotas & Scale (`M34`, `M37`, `M43`, `M44`) — RESOLVED:**
    - Dedicated route rate limiters emit `X-RateLimit-*` headers; `/readyz` performs non-mutating `os.access` + `worker_pool` inspection; per-session storage quota (`MAX_SESSION_STORAGE_BYTES`), composite SQLite indexing (`idx_jobs_session_created`) + correlated track subquery, bounded `SSEBackpressureBuffer` coalescing, chunked streaming, atomic `reserved_bytes` disk reservation ledger, and upstream `CircuitBreaker` (`503` + `Retry-After`) are active.
 7. **HTTP Security Headers & Byte-Range Delivery (`M38`) — RESOLVED:**
    - `app/main.py` injects strict `Content-Security-Policy` and HTTPS-gated `Strict-Transport-Security`; `download_job_file()` supports bounded `206 Partial Content` / `416` HTTP `Range` delivery via `<=64 KiB` `_iter_file_range()` streaming.
 8. **Log Secret Scrubbing (`M39`) — RESOLVED:**
    - `SecretRedactionFilter` and `redact_secrets()` scrub proxy credentials, sensitive query parameters, authorization/cookie headers, and session tokens across logs and error strings.
-9. **In-Memory Volatile State:** `JobManager._active_jobs`, `SSEBackpressureBuffer` listeners, `CircuitBreaker`, and `RateLimiter._history` live in process memory — requiring single-worker Uvicorn deployment (`--workers 1` default) for consistent state.
+9. **In-Memory Volatile State:** `JobManager._active_jobs`, `_queued_order`, `SSEBackpressureBuffer` listeners, `CircuitBreaker`, and `RateLimiter._history` live in process memory — requiring single-worker Uvicorn deployment (`--workers 1` default) for consistent state.
 
 ---
 
-## 3. Remaining & Pending Improvements (Status Summary)
+## 3. Verification & Environment Classification (`2026-12-07`)
 
-- **Delivered & Verified Locally (`f5350aa` + `M41–M45`):** Runtime SSRF hooks (`M16`), offline tests + 0 Ruff (`M17`), profiles/7-codec audio/guardrails (`M18–M20`), explicit mode toggle (`M24`), ZIP & extraction caps (`M27–M28`), retry/cancel/startup recovery (`M32–M33`), rate/SSE limits & session delete (`M34–M35`), library metadata & filters (`M36`), session quotas (`M37`), CSP/HSTS/Range `206`/pure DOM (`M38`), log secret redaction (`M39`), mobile/accessibility (`M40`), Chrome CDP E2E (`M41`), Docker runtime hardening (`M42`), SQLite/SSE/streaming optimization (`M43`), disk reservation & circuit breaker (`M44`), and M45 doc/manifest/gate checks.
-- **Honest Deferred / Unverified Tool Items:** End-to-end `#video-options-panel` UI selection (`M21`), direct FFmpeg `-protocol_whitelist` flags (`M22`), `POST /api/v1/uploads/jobs` (`M23`), per-track live status/retry/multi-job tray (`M25`/`M26`/`M29`/`M30`/`M31`), plus external CLI checks (`docker-smoke` is `CI-only`; `playwright`, `pip-audit`, and `bandit` are `unverified` locally).
+- **Delivered & Verified Locally (`M16–M45` Complete):** All 30 Phase B milestones (`M16–M45`) are implemented and verified with offline `pytest` (including real `ffmpeg.exe` transcode/remux and headless Chromium CDP E2E tests), `ruff check`, `pip check`, and `tests/test_preservation.py`.
+- **External Tool Classification:** Live Linux `docker-smoke` is `CI-only` (`.github/workflows/ci.yml`); `playwright`, `pip-audit`, and `bandit` are `unverified` locally (not installed in `.venv`).

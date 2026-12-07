@@ -9,13 +9,24 @@ import json
 import logging
 import math
 import threading
+import uuid
 from collections import deque
 from collections.abc import AsyncGenerator, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 from urllib.parse import quote
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response, status
+from fastapi import (
+    APIRouter,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+    status,
+)
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
@@ -25,6 +36,8 @@ from app.core.constants import (
     DownloadProfile,
     ErrorCode,
     JobStatus,
+    TrackStatus,
+    VideoContainer,
     classify_media_type,
     normalize_media_type,
 )
@@ -34,11 +47,21 @@ from app.core.security import (
     SSRFSecurityException,
     extract_client_ip,
     parse_http_range,
+    validate_upload_magic_bytes,
     validate_url,
 )
 from app.core.session import get_or_create_session_id
 from app.db.database import get_db_read
-from app.db.repository import get_job, get_tracks_for_job, list_jobs_paginated
+from app.db.repository import (
+    get_job,
+    get_job_queue_position,
+    get_queued_job_positions,
+    get_tracks_for_job,
+    list_jobs_paginated,
+)
+from app.engine.audio_tagger import probe_media_info_with_ffmpeg
+from app.engine.janitor import cleanup_job_temp_dir, get_job_temp_dir
+from app.engine.sanitizer import safe_path_join, sanitize_filename
 from app.engine.ytdlp_engine import ProgressEvent
 from app.models.metadata import MetadataOverride, strip_control_characters
 from app.services.job_manager import (
@@ -48,6 +71,7 @@ from app.services.job_manager import (
     JobManager,
     JobNotFoundException,
     PlaylistQuotaExceededException,
+    QueueFullException,
     RateLimiter,
     RateLimitExceededException,
     RateLimitStatus,
@@ -72,6 +96,14 @@ class MetadataRequest(BaseModel):
 
     url: str = Field(..., description="Target media URL to inspect")
     is_playlist: bool = Field(default=False, description="Hint whether URL target is a playlist")
+
+
+class TrackSubmitMeta(BaseModel):
+    """Optional pre-registration track metadata supplied on job submission (M25)."""
+
+    index: int = Field(..., ge=1)
+    title: str | None = Field(default=None, max_length=500)
+    duration_seconds: int = Field(default=0, ge=0)
 
 
 class JobSubmitRequest(BaseModel):
@@ -104,6 +136,15 @@ class JobSubmitRequest(BaseModel):
     estimated_bytes: int | None = Field(
         default=None, ge=0, description="Optional estimated output size in bytes"
     )
+    video_container: VideoContainer | str | None = Field(
+        default=None, description="Target video container (mp4, mkv, webm)"
+    )
+    video_resolution: int | str | None = Field(
+        default=None, description="Optional maximum video resolution (360p..2160p or best)"
+    )
+    available_heights: list[int] | None = Field(
+        default=None, description="Reported source video heights for anti-upscaling guardrails"
+    )
     metadata_overrides: MetadataOverride | None = Field(
         default=None,
         description="Custom metadata and artwork overrides for media item",
@@ -111,6 +152,10 @@ class JobSubmitRequest(BaseModel):
     track_overrides: dict[int, MetadataOverride] | None = Field(
         default=None,
         description="Optional per-track metadata overrides for playlist items",
+    )
+    tracks: list[TrackSubmitMeta] | None = Field(
+        default=None,
+        description="Optional track list metadata for live per-track status pre-registration",
     )
 
     @field_validator("artist", "album", mode="before")
@@ -192,7 +237,11 @@ def _check_file_availability(file_path_str: str | None) -> bool:
         return False
 
 
-def _format_job_response(job: dict[str, Any]) -> dict[str, Any]:
+def _format_job_response(
+    job: dict[str, Any],
+    tracks: list[dict[str, Any]] | None = None,
+    queue_position: int | None = None,
+) -> dict[str, Any]:
     """Formats a database job record into an API-safe response dictionary."""
     file_path_str = job.get("file_path")
     file_available = _check_file_availability(file_path_str)
@@ -204,6 +253,9 @@ def _format_job_response(job: dict[str, Any]) -> dict[str, Any]:
     res.setdefault("artist", None)
     res.setdefault("album", None)
     res.setdefault("duration_seconds", None)
+    res.setdefault("downloaded_bytes", None)
+    res.setdefault("total_bytes", None)
+    res["queue_position"] = queue_position if res.get("status") == JobStatus.QUEUED.value else None
     raw_media_type = res.get("media_type")
     if isinstance(raw_media_type, str) and raw_media_type.strip():
         res["media_type"] = raw_media_type.strip().lower()
@@ -216,6 +268,14 @@ def _format_job_response(job: dict[str, Any]) -> dict[str, Any]:
         )
     if res.get("error_message"):
         res["error_message"] = _sanitize_error_message(res["error_message"])
+    if tracks is not None:
+        res["total_tracks"] = len(tracks)
+        res["succeeded_tracks"] = sum(
+            1 for t in tracks if t.get("status") == TrackStatus.COMPLETED.value
+        )
+        res["failed_tracks"] = sum(
+            1 for t in tracks if t.get("status") == TrackStatus.FAILED.value
+        )
     return res
 
 
@@ -455,12 +515,19 @@ async def create_download_job(
             album=payload.album,
             duration_seconds=payload.duration_seconds,
             estimated_bytes=payload.estimated_bytes,
+            video_container=payload.video_container,
+            video_resolution=payload.video_resolution,
+            available_heights=payload.available_heights,
+            tracks=(
+                [t.model_dump() for t in payload.tracks] if payload.tracks else None
+            ),
         )
         return {
             "status": "success",
             "data": {
                 "job_id": job_id,
                 "status": JobStatus.QUEUED.value,
+                "queue_position": manager.get_queue_position(job_id),
             },
         }
     except RateLimitExceededException as e:
@@ -469,6 +536,15 @@ async def create_download_job(
             detail={
                 "code": ErrorCode.RATE_LIMIT_EXCEEDED.value,
                 "message": "Submission rate limit exceeded. Please wait a minute before retrying.",
+            },
+            headers=rate_headers,
+        ) from e
+    except QueueFullException as e:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "code": ErrorCode.QUEUE_FULL.value,
+                "message": redact_secrets(str(e)),
             },
             headers=rate_headers,
         ) from e
@@ -531,6 +607,225 @@ async def create_download_job(
         ) from e
 
 
+@router.post("/uploads/jobs", status_code=status.HTTP_201_CREATED)
+async def create_upload_conversion_job(
+    request: Request,
+    response: Response,
+    file: Annotated[UploadFile, File(...)],
+    format: Annotated[str | None, Form()] = None,
+    quality: Annotated[str | None, Form()] = None,
+    profile: Annotated[str | None, Form()] = None,
+    video_container: Annotated[str | None, Form()] = None,
+    video_resolution: Annotated[str | None, Form()] = None,
+    title: Annotated[str | None, Form()] = None,
+    artist: Annotated[str | None, Form()] = None,
+    album: Annotated[str | None, Form()] = None,
+    year: Annotated[int | None, Form()] = None,
+) -> dict[str, Any]:
+    """Accepts a bounded user-owned media file upload and queues conversion/tagging (M23)."""
+    manager = get_job_manager()
+    rate_headers = _enforce_rate_limit(
+        manager.rate_limiter,
+        request,
+        response,
+        detail_message="Submission rate limit exceeded. Please wait a minute before retrying.",
+    )
+
+    max_upload_bytes = max(1, int(settings.MAX_UPLOAD_BYTES))
+    raw_content_length = request.headers.get("content-length")
+    if raw_content_length and raw_content_length.isdigit():
+        if int(raw_content_length) > max_upload_bytes + (2 * 1024 * 1024):
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail={
+                    "code": ErrorCode.FILE_TOO_LARGE.value,
+                    "message": f"Upload exceeds maximum allowed size of {max_upload_bytes} bytes.",
+                },
+                headers=rate_headers,
+            )
+
+    raw_filename = Path(file.filename or "").name
+    if not raw_filename:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": ErrorCode.UNSUPPORTED_MEDIA.value,
+                "message": "Uploaded filename cannot be empty.",
+            },
+            headers=rate_headers,
+        )
+
+    if year is not None and (year < 1000 or year > 2100):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": ErrorCode.INVALID_FORMAT.value,
+                "message": "Year must be between 1000 and 2100.",
+            },
+            headers=rate_headers,
+        )
+
+    try:
+        v_cont = video_container.strip() if (video_container and video_container.strip()) else None
+        v_res = (
+            video_resolution.strip() if (video_resolution and video_resolution.strip()) else None
+        )
+        resolved_profile_str, resolved_fmt, resolved_qual = manager.resolve_format_and_profile(
+            target_format=format if (format and format.strip()) else None,
+            quality=quality if (quality and quality.strip()) else None,
+            profile=profile if (profile and profile.strip()) else None,
+            video_container=v_cont,
+            video_resolution=v_res,
+        )
+    except InvalidFormatException as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": ErrorCode.INVALID_FORMAT.value, "message": redact_secrets(str(exc))},
+            headers=rate_headers,
+        ) from exc
+
+    session_id, _ = get_or_create_session_id(request)
+    try:
+        manager.preflight_queue_admission(session_id)
+    except QueueFullException as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "code": ErrorCode.QUEUE_FULL.value,
+                "message": redact_secrets(str(exc)),
+            },
+            headers=rate_headers,
+        ) from exc
+    request_id = getattr(request.state, "request_id", None)
+    job_id = str(uuid.uuid4())
+    temp_dir = get_job_temp_dir(job_id)
+
+    ext = Path(raw_filename).suffix.lower()
+    safe_stem = sanitize_filename(Path(raw_filename).stem) or "upload_source"
+    dest_path = safe_path_join(temp_dir, f"{safe_stem}{ext or '.bin'}")
+
+    bytes_written = 0
+    header_buf = bytearray()
+    try:
+        with open(dest_path, "wb") as out_fh:
+            while True:
+                chunk = await file.read(65536)
+                if not chunk:
+                    break
+                bytes_written += len(chunk)
+                if bytes_written > max_upload_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        detail={
+                            "code": ErrorCode.FILE_TOO_LARGE.value,
+                            "message": (
+                                f"Upload exceeds maximum allowed size of {max_upload_bytes} bytes."
+                            ),
+                        },
+                        headers=rate_headers,
+                    )
+                if len(header_buf) < 64:
+                    header_buf.extend(chunk[: 64 - len(header_buf)])
+                out_fh.write(chunk)
+
+        validate_upload_magic_bytes(raw_filename, bytes(header_buf))
+        probe = probe_media_info_with_ffmpeg(dest_path)
+        if not probe.get("recognized"):
+            raise InvalidURLException("Uploaded file does not contain a valid media stream.")
+        if resolved_fmt in {c.value for c in VideoContainer} and not probe.get("has_video"):
+            raise InvalidURLException(
+                f"Cannot convert audio-only upload to video container '{resolved_fmt}'."
+            )
+
+        src_height = probe.get("height")
+        source_h_int = src_height if isinstance(src_height, int) and src_height > 0 else None
+
+        is_vid_target = resolved_fmt in {c.value for c in VideoContainer}
+        manager.submit_upload_job(
+            job_id=job_id,
+            source_path=dest_path,
+            original_filename=raw_filename,
+            uploaded_bytes=bytes_written,
+            target_format=resolved_fmt,
+            quality=resolved_qual,
+            profile=resolved_profile_str,
+            video_container=resolved_fmt if is_vid_target else None,
+            video_resolution=resolved_qual if is_vid_target else None,
+            source_height=source_h_int,
+            title=title,
+            artist=artist,
+            album=album,
+            year=year,
+            session_id=session_id,
+            request_id=request_id,
+        )
+        return {
+            "status": "success",
+            "data": {
+                "job_id": job_id,
+                "status": JobStatus.QUEUED.value,
+                "queue_position": manager.get_queue_position(job_id),
+            },
+        }
+    except HTTPException:
+        cleanup_job_temp_dir(job_id)
+        raise
+    except QueueFullException as exc:
+        cleanup_job_temp_dir(job_id)
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={"code": ErrorCode.QUEUE_FULL.value, "message": redact_secrets(str(exc))},
+            headers=rate_headers,
+        ) from exc
+    except InvalidURLException as exc:
+        cleanup_job_temp_dir(job_id)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": ErrorCode.UNSUPPORTED_MEDIA.value, "message": redact_secrets(str(exc))},
+            headers=rate_headers,
+        ) from exc
+    except InvalidFormatException as exc:
+        cleanup_job_temp_dir(job_id)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": ErrorCode.INVALID_FORMAT.value, "message": redact_secrets(str(exc))},
+            headers=rate_headers,
+        ) from exc
+    except StorageLimitExceededException as exc:
+        cleanup_job_temp_dir(job_id)
+        raise HTTPException(
+            status_code=status.HTTP_507_INSUFFICIENT_STORAGE,
+            detail={
+                "code": ErrorCode.STORAGE_LIMIT_EXCEEDED.value,
+                "message": redact_secrets(str(exc)),
+            },
+            headers=rate_headers,
+        ) from exc
+    except CircuitBreakerOpenException as exc:
+        cleanup_job_temp_dir(job_id)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": ErrorCode.CIRCUIT_BREAKER_OPEN.value,
+                "message": redact_secrets(str(exc)),
+            },
+            headers={**rate_headers, "Retry-After": str(exc.retry_after_seconds)},
+        ) from exc
+    except Exception as exc:
+        cleanup_job_temp_dir(job_id)
+        logger.error("Failed to process uploaded media job: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "code": ErrorCode.INTERNAL_ERROR.value,
+                "message": _sanitize_error_message(str(exc)),
+            },
+            headers=rate_headers,
+        ) from exc
+    finally:
+        await file.close()
+
+
 @router.get("/jobs")
 async def list_download_jobs(
     request: Request,
@@ -564,8 +859,28 @@ async def list_download_jobs(
             session_id=session_id,
             media_type=validated_media_type,
         )
+        manager = get_job_manager()
+        mem_positions = manager.get_queue_position_map()
+        db_positions = (
+            get_queued_job_positions(conn)
+            if any(
+                item.get("status") == JobStatus.QUEUED.value and item["id"] not in mem_positions
+                for item in items
+            )
+            else {}
+        )
 
-    formatted_items = [_format_job_response(item) for item in items]
+    formatted_items = [
+        _format_job_response(
+            item,
+            queue_position=(
+                mem_positions.get(item["id"]) or db_positions.get(item["id"])
+                if item.get("status") == JobStatus.QUEUED.value
+                else None
+            ),
+        )
+        for item in items
+    ]
     total_pages = math.ceil(total_count / page_size) if total_count > 0 else 1
 
     return {
@@ -596,10 +911,81 @@ async def get_job_status(job_id: str, request: Request) -> dict[str, Any]:
                 detail={"code": ErrorCode.JOB_NOT_FOUND.value, "message": "Job not found"},
             )
         tracks = get_tracks_for_job(conn, job_id)
+        queue_pos: int | None = None
+        if job.get("status") == JobStatus.QUEUED.value:
+            manager = get_job_manager()
+            queue_pos = manager.get_queue_position_map().get(job_id) or get_job_queue_position(
+                conn, job_id
+            )
 
-    formatted_job = _format_job_response(job)
-    formatted_job["tracks"] = tracks
+    formatted_job = _format_job_response(job, tracks=tracks, queue_position=queue_pos)
+    formatted_job["tracks"] = [
+        {
+            **t,
+            "error_message": (
+                _sanitize_error_message(t["error_message"])
+                if t.get("error_message")
+                else None
+            ),
+        }
+        for t in tracks
+    ]
     return {"status": "success", "data": formatted_job}
+
+
+@router.post("/jobs/{job_id}/tracks/{track_index}/retry")
+async def retry_single_track_execution(
+    job_id: str, track_index: int, request: Request, response: Response
+) -> dict[str, Any]:
+    """Retries a single failed track within a session-owned playlist job (M26)."""
+    manager = get_job_manager()
+    rate_headers = _enforce_rate_limit(
+        manager.rate_limiter,
+        request,
+        response,
+        detail_message="Submission rate limit exceeded. Please wait a minute before retrying.",
+    )
+    session_id, _ = get_or_create_session_id(request)
+    request_id = getattr(request.state, "request_id", None)
+
+    try:
+        result = manager.retry_failed_track(
+            job_id=job_id,
+            track_index=track_index,
+            session_id=session_id,
+            request_id=request_id,
+        )
+        return {"status": "success", "data": result}
+    except JobNotFoundException as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": ErrorCode.JOB_NOT_FOUND.value, "message": redact_secrets(str(exc))},
+            headers=rate_headers,
+        ) from exc
+    except (JobConflictException, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": ErrorCode.INVALID_FORMAT.value, "message": redact_secrets(str(exc))},
+            headers=rate_headers,
+        ) from exc
+    except StorageLimitExceededException as exc:
+        raise HTTPException(
+            status_code=status.HTTP_507_INSUFFICIENT_STORAGE,
+            detail={
+                "code": ErrorCode.STORAGE_LIMIT_EXCEEDED.value,
+                "message": redact_secrets(str(exc)),
+            },
+            headers=rate_headers,
+        ) from exc
+    except CircuitBreakerOpenException as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": ErrorCode.CIRCUIT_BREAKER_OPEN.value,
+                "message": redact_secrets(str(exc)),
+            },
+            headers={**rate_headers, "Retry-After": str(exc.retry_after_seconds)},
+        ) from exc
 
 
 @router.post("/jobs/{job_id}/retry")
@@ -660,12 +1046,24 @@ async def retry_job_execution(
         else None
     )
 
+    retry_fmt = job["format"]
+    retry_qual = job["quality"]
+    retry_prof = job.get("profile", DownloadProfile.STANDARD.value)
+    retry_video_container: str | None = None
+    retry_video_resolution: str | None = None
+    if (
+        isinstance(retry_fmt, str)
+        and retry_fmt.strip().lower() in {c.value for c in VideoContainer}
+    ) or retry_prof == DownloadProfile.RAW_VIDEO.value:
+        retry_video_container = retry_fmt
+        retry_video_resolution = retry_qual
+
     try:
         new_job_id = manager.submit_job(
             url=job["url"],
-            target_format=job["format"],
-            quality=job["quality"],
-            profile=job.get("profile", DownloadProfile.STANDARD.value),
+            target_format=retry_fmt,
+            quality=retry_qual,
+            profile=retry_prof,
             is_playlist=bool(job.get("is_playlist", 0)),
             selected_indices=selected_indices,
             title=job.get("title"),
@@ -677,6 +1075,20 @@ async def retry_job_execution(
             album=job.get("album"),
             duration_seconds=job.get("duration_seconds"),
             estimated_bytes=retry_estimated_bytes,
+            video_container=retry_video_container,
+            video_resolution=retry_video_resolution,
+            tracks=(
+                [
+                    {
+                        "index": t["track_index"],
+                        "title": t["track_title"],
+                        "duration_seconds": t.get("duration") or 0,
+                    }
+                    for t in tracks
+                ]
+                if tracks
+                else None
+            ),
         )
         return {
             "status": "success",
@@ -685,12 +1097,19 @@ async def retry_job_execution(
                 "job_id": new_job_id,
                 "title": job.get("title"),
                 "status": JobStatus.QUEUED.value,
+                "queue_position": manager.get_queue_position(new_job_id),
             },
         }
     except RateLimitExceededException as e:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail={"code": ErrorCode.RATE_LIMIT_EXCEEDED.value, "message": redact_secrets(str(e))},
+            headers=rate_headers,
+        ) from e
+    except QueueFullException as e:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={"code": ErrorCode.QUEUE_FULL.value, "message": redact_secrets(str(e))},
             headers=rate_headers,
         ) from e
     except PlaylistQuotaExceededException as e:
@@ -750,7 +1169,6 @@ async def retry_job_execution(
             },
             headers=rate_headers,
         ) from e
-
 
 
 @router.post("/jobs/{job_id}/cancel")
@@ -885,6 +1303,74 @@ async def stream_job_events(job_id: str, request: Request) -> StreamingResponse:
             JobStatus.EXPIRED.value,
         }
 
+        def _build_db_sse_event(job_row: dict[str, Any]) -> dict[str, Any]:
+            current_status = job_row.get("status")
+            db_queue_pos: int | None = None
+            with get_db_read() as t_conn:
+                raw_tracks = get_tracks_for_job(t_conn, job_id)
+                if current_status == JobStatus.QUEUED.value:
+                    db_queue_pos = (
+                        manager.get_queue_position_map().get(job_id)
+                        or get_job_queue_position(t_conn, job_id)
+                    )
+            safe_tracks = [
+                {
+                    "track_index": t["track_index"],
+                    "track_title": t["track_title"],
+                    "status": t["status"],
+                    "error_message": (
+                        _sanitize_error_message(t["error_message"])
+                        if t.get("error_message")
+                        else None
+                    ),
+                }
+                for t in raw_tracks
+            ]
+            total_tracks = (
+                len(safe_tracks) if safe_tracks else (None if job_row.get("is_playlist") else 1)
+            )
+            completed_tracks = (
+                sum(1 for t in safe_tracks if t["status"] == TrackStatus.COMPLETED.value)
+                if safe_tracks
+                else (1 if current_status == JobStatus.COMPLETED.value else 0)
+            )
+            active_track_idx = next(
+                (
+                    t["track_index"]
+                    for t in safe_tracks
+                    if t["status"]
+                    in (
+                        TrackStatus.DOWNLOADING.value,
+                        TrackStatus.CONVERTING.value,
+                        TrackStatus.TAGGING.value,
+                    )
+                ),
+                None,
+            )
+            if active_track_idx is None and safe_tracks:
+                if current_status == JobStatus.COMPLETED.value:
+                    active_track_idx = safe_tracks[-1]["track_index"]
+            return {
+                "job_id": job_id,
+                "status": current_status,
+                "stage": current_status,
+                "progress": job_row.get("progress", 0),
+                "speed": job_row.get("speed", 0.0),
+                "eta": job_row.get("eta", 0),
+                "queue_position": db_queue_pos,
+                "downloaded_bytes": job_row.get("downloaded_bytes"),
+                "total_bytes": job_row.get("total_bytes"),
+                "file_size": job_row.get("file_size"),
+                "title": job_row.get("title"),
+                "current_title": job_row.get("title"),
+                "current_track": job_row.get("title"),
+                "total_tracks": total_tracks,
+                "completed_tracks": completed_tracks,
+                "track_index": active_track_idx,
+                "tracks": safe_tracks,
+                "error_message": _sanitize_error_message(job_row.get("error_message", "")),
+            }
+
         try:
             # If no active in-memory context exists, check DB immediately
             if not context:
@@ -892,27 +1378,19 @@ async def stream_job_events(job_id: str, request: Request) -> StreamingResponse:
                     current_job = get_job(conn, job_id, session_id=session_id)
                 if not current_job:
                     return
-                current_status = current_job.get("status")
-                db_event = {
-                    "job_id": job_id,
-                    "status": current_status,
-                    "stage": current_status,
-                    "progress": current_job.get("progress", 0),
-                    "speed": current_job.get("speed", 0.0),
-                    "eta": current_job.get("eta", 0),
-                    "title": current_job.get("title"),
-                    "current_title": current_job.get("title"),
-                    "current_track": current_job.get("title"),
-                    "total_tracks": None,
-                    "completed_tracks": None,
-                    "track_index": None,
-                    "error_message": _sanitize_error_message(
-                        current_job.get("error_message", "")
-                    ),
-                }
+                db_event = _build_db_sse_event(current_job)
                 yield f"data: {json.dumps(db_event)}\n\n"
-                if current_status in terminal_states:
+                if db_event["status"] in terminal_states:
                     return
+            elif context.last_event is None:
+                initial_qpos = manager.get_queue_position(job_id)
+                if initial_qpos is not None:
+                    with get_db_read() as q_conn:
+                        queued_row = get_job(q_conn, job_id, session_id=session_id)
+                    if queued_row and queued_row.get("status") == JobStatus.QUEUED.value:
+                        queued_ev = _build_db_sse_event(queued_row)
+                        queued_ev["queue_position"] = initial_qpos
+                        yield f"data: {json.dumps(queued_ev)}\n\n"
 
             while True:
                 try:
@@ -930,6 +1408,21 @@ async def stream_job_events(job_id: str, request: Request) -> StreamingResponse:
                                 else event.current_track
                             )
                         )
+                        with get_db_read() as t_conn:
+                            live_tracks = get_tracks_for_job(t_conn, event.job_id)
+                        safe_live_tracks = [
+                            {
+                                "track_index": t["track_index"],
+                                "track_title": t["track_title"],
+                                "status": t["status"],
+                                "error_message": (
+                                    _sanitize_error_message(t["error_message"])
+                                    if t.get("error_message")
+                                    else None
+                                ),
+                            }
+                            for t in live_tracks
+                        ]
                         event_data: dict[str, Any] = {
                             "job_id": event.job_id,
                             "status": event.stage,
@@ -937,12 +1430,37 @@ async def stream_job_events(job_id: str, request: Request) -> StreamingResponse:
                             "progress": event.percent,
                             "speed": event.speed_bytes,
                             "eta": event.eta_seconds,
+                            "queue_position": (
+                                event.queue_position
+                                if event.queue_position is not None
+                                else (
+                                    manager.get_queue_position(event.job_id)
+                                    if event.stage == JobStatus.QUEUED.value
+                                    else None
+                                )
+                            ),
+                            "downloaded_bytes": event.downloaded_bytes,
+                            "total_bytes": event.total_bytes,
+                            "file_size": event.file_size,
                             "title": safe_track,
                             "current_title": safe_track,
                             "current_track": safe_track,
-                            "total_tracks": event.total_tracks,
-                            "completed_tracks": event.track_index,
+                            "total_tracks": (
+                                event.total_tracks
+                                if event.total_tracks is not None
+                                else (len(safe_live_tracks) if safe_live_tracks else None)
+                            ),
+                            "completed_tracks": (
+                                sum(
+                                    1
+                                    for t in safe_live_tracks
+                                    if t["status"] == TrackStatus.COMPLETED.value
+                                )
+                                if safe_live_tracks
+                                else event.track_index
+                            ),
                             "track_index": event.track_index,
+                            "tracks": safe_live_tracks,
                         }
                         if is_failed_stage:
                             event_data["error_message"] = safe_track
@@ -957,26 +1475,9 @@ async def stream_job_events(job_id: str, request: Request) -> StreamingResponse:
                     with get_db_read() as conn:
                         polled_job = get_job(conn, job_id, session_id=session_id)
                     if polled_job:
-                        current_status = polled_job.get("status")
-                        db_event = {
-                            "job_id": job_id,
-                            "status": current_status,
-                            "stage": current_status,
-                            "progress": polled_job.get("progress", 0),
-                            "speed": polled_job.get("speed", 0.0),
-                            "eta": polled_job.get("eta", 0),
-                            "title": polled_job.get("title"),
-                            "current_title": polled_job.get("title"),
-                            "current_track": polled_job.get("title"),
-                            "total_tracks": None,
-                            "completed_tracks": None,
-                            "track_index": None,
-                            "error_message": _sanitize_error_message(
-                                polled_job.get("error_message", "")
-                            ),
-                        }
+                        db_event = _build_db_sse_event(polled_job)
                         yield f"data: {json.dumps(db_event)}\n\n"
-                        if current_status in terminal_states:
+                        if db_event["status"] in terminal_states:
                             break
                     else:
                         break

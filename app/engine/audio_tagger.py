@@ -6,6 +6,7 @@ and safe FFmpeg audio conversion without shell execution.
 
 import base64
 import logging
+import re
 import subprocess
 from pathlib import Path
 
@@ -16,10 +17,31 @@ from mutagen.oggopus import OggOpus
 from mutagen.oggvorbis import OggVorbis
 from mutagen.wave import WAVE
 
-from app.core.constants import AudioFormat, parse_and_validate_audio_target
+from app.core.constants import (
+    AudioFormat,
+    VideoContainer,
+    parse_and_validate_audio_target,
+    parse_and_validate_video_target,
+)
 from app.engine.ffmpeg_locator import get_ffmpeg_path
 
 logger = logging.getLogger(__name__)
+
+
+def _validate_local_ffmpeg_input(input_file: Path) -> Path:
+    """Ensures FFmpeg inputs are local regular files (no URI or flag injection)."""
+    raw_str = str(input_file).replace("\\", "/")
+    if (
+        "://" in raw_str
+        or re.match(r"^[a-zA-Z]{2,}:/", raw_str)
+        or raw_str.lstrip().startswith("-")
+    ):
+        raise ValueError(f"FFmpeg input must be a local regular file path, got: {input_file!r}")
+    if not input_file.exists():
+        raise FileNotFoundError(f"Input file does not exist: {input_file}")
+    if not input_file.is_file():
+        raise ValueError(f"FFmpeg input must be a local regular file: {input_file}")
+    return input_file.resolve()
 
 
 def convert_audio(
@@ -46,15 +68,23 @@ def convert_audio(
         RuntimeError: If FFmpeg transcode fails.
         FileNotFoundError: If input file is missing.
     """
-    if not input_file.exists():
-        raise FileNotFoundError(f"Input file does not exist: {input_file}")
+    resolved_input = _validate_local_ffmpeg_input(input_file)
 
     base_codec, norm_q, _ = parse_and_validate_audio_target(target_format, quality_kbps)
     ffmpeg_bin = get_ffmpeg_path()
     output_file.parent.mkdir(parents=True, exist_ok=True)
 
-    # Base command: overwrite output, disable stdin interaction, drop video streams
-    cmd: list[str] = [ffmpeg_bin, "-y", "-nostdin", "-i", str(input_file), "-vn"]
+    # Base command: overwrite output, disable stdin interaction, restrict to local file/pipe
+    cmd: list[str] = [
+        ffmpeg_bin,
+        "-y",
+        "-nostdin",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-i",
+        str(resolved_input),
+        "-vn",
+    ]
 
     if base_codec == "mp3":
         cmd.extend(["-c:a", "libmp3lame"])
@@ -97,6 +127,151 @@ def convert_audio(
         logger.error("FFmpeg conversion failed: %s", result.stderr)
         raise RuntimeError(f"FFmpeg conversion failed: {result.stderr.strip()}")
 
+    return output_file
+
+
+def probe_media_info_with_ffmpeg(input_file: Path) -> dict[str, int | bool | None]:
+    """Probes local media file container streams via FFmpeg without ffprobe dependency."""
+    resolved_input = _validate_local_ffmpeg_input(input_file)
+    ffmpeg_bin = get_ffmpeg_path()
+    probe = subprocess.run(  # noqa: S603
+        [
+            ffmpeg_bin,
+            "-nostdin",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+            str(resolved_input),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        shell=False,
+        timeout=15,
+    )
+    stderr = probe.stderr or ""
+    has_video = "Video:" in stderr
+    has_audio = "Audio:" in stderr
+    height: int | None = None
+    for line in stderr.splitlines():
+        if "Video:" in line:
+            match = re.search(r"\b(\d{2,5})x(\d{2,5})\b", line)
+            if match:
+                height = int(match.group(2))
+                break
+    return {
+        "has_video": has_video,
+        "has_audio": has_audio,
+        "height": height,
+        "recognized": has_video or has_audio,
+    }
+
+
+def remux_or_convert_video(
+    input_file: Path,
+    output_file: Path,
+    target_container: VideoContainer | str,
+    max_height: int | str | None = None,
+    source_height: int | None = None,
+) -> Path:
+    """Remuxes or safely downscales a local video file with anti-upscaling and SAR/DAR safety.
+
+    Prefers stream-copy (-c copy) when compatible and not downscaling; enforces
+    -protocol_whitelist file,pipe, -nostdin, shell=False, and rejects requests above source height.
+    """
+    resolved_input = _validate_local_ffmpeg_input(input_file)
+    avail = [source_height] if source_height is not None and source_height > 0 else None
+    cont_norm, parsed_height = parse_and_validate_video_target(
+        target_container, max_height, available_heights=avail
+    )
+
+    effective_src_height = source_height
+    if effective_src_height is None and parsed_height is not None:
+        probed = probe_media_info_with_ffmpeg(resolved_input)
+        probed_h = probed.get("height")
+        if isinstance(probed_h, int) and probed_h > 0:
+            effective_src_height = probed_h
+            parse_and_validate_video_target(
+                cont_norm, parsed_height, available_heights=[effective_src_height]
+            )
+
+    ffmpeg_bin = get_ffmpeg_path()
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    src_ext = resolved_input.suffix.lower().lstrip(".")
+
+    needs_downscale = bool(
+        parsed_height is not None
+        and effective_src_height is not None
+        and effective_src_height > parsed_height
+    )
+    can_try_copy = not needs_downscale and (
+        (cont_norm in ("mp4", "mkv") and src_ext in ("mp4", "mov", "mkv", "m4v"))
+        or (cont_norm == "webm" and src_ext == "webm")
+    )
+
+    if can_try_copy:
+        copy_cmd: list[str] = [
+            ffmpeg_bin,
+            "-y",
+            "-nostdin",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+            str(resolved_input),
+            "-c",
+            "copy",
+        ]
+        if cont_norm == "mp4":
+            copy_cmd.extend(["-movflags", "+faststart"])
+        copy_cmd.append(str(output_file))
+
+        copy_res = subprocess.run(  # noqa: S603
+            copy_cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            shell=False,
+            timeout=300,
+        )
+        if copy_res.returncode == 0 and output_file.exists() and output_file.stat().st_size > 0:
+            return output_file
+
+    # Re-encode / downscale path: never upscale and always preserve SAR/DAR
+    vf_filter = (
+        f"scale=-2:min(ih,{parsed_height}),setsar=sar"
+        if parsed_height is not None
+        else "setsar=sar"
+    )
+    transcode_cmd: list[str] = [
+        ffmpeg_bin,
+        "-y",
+        "-nostdin",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-i",
+        str(resolved_input),
+        "-vf",
+        vf_filter,
+    ]
+    if cont_norm == "webm":
+        transcode_cmd.extend(["-c:v", "libvpx-vp9", "-crf", "30", "-b:v", "0", "-c:a", "libopus"])
+    else:
+        transcode_cmd.extend(["-c:v", "libx264", "-preset", "medium", "-c:a", "aac"])
+        if cont_norm == "mp4":
+            transcode_cmd.extend(["-movflags", "+faststart"])
+    transcode_cmd.append(str(output_file))
+
+    result = subprocess.run(  # noqa: S603
+        transcode_cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+        shell=False,
+        timeout=300,
+    )
+    if result.returncode != 0:
+        logger.error("FFmpeg video processing failed: %s", result.stderr)
+        raise RuntimeError(f"FFmpeg video processing failed: {result.stderr.strip()}")
     return output_file
 
 

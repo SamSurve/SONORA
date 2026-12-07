@@ -125,7 +125,14 @@ class _CDPBrowserSession:
                     f"Headless browser exited prematurely ({self._proc.returncode})"
                 )
             if port_file.exists():
-                raw = port_file.read_text(encoding="utf-8", errors="ignore").strip().splitlines()
+                try:
+                    raw = (
+                        port_file.read_text(encoding="utf-8", errors="ignore")
+                        .strip()
+                        .splitlines()
+                    )
+                except OSError:
+                    raw = []
                 if raw and raw[0].isdigit():
                     debug_port = int(raw[0])
                     break

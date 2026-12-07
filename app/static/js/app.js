@@ -27,6 +27,8 @@
     selectedProfile: 'standard',
     targetFormat: 'mp3_320',
     quality: '320',
+    videoContainer: 'mp4',
+    videoResolution: 'best',
     metadata: null,
     customArtwork: null,
     activePlaylistTrackIndex: 1,
@@ -39,6 +41,10 @@
     isInspecting: false,
     isSubmittingJob: false,
   };
+
+  // Multi-job concurrent manager registry (M31)
+  const activeJobs = new Map();
+  const TERMINAL_JOB_STATES = new Set(['completed', 'failed', 'cancelled', 'expired']);
 
   const modalState = {
     activeModal: null,
@@ -60,6 +66,8 @@
     elements.urlInput = document.getElementById('url-input');
     elements.clearBtn = document.getElementById('clear-btn');
     elements.submitBtn = document.getElementById('submit-btn');
+    elements.mediaUploadInput = document.getElementById('media-upload-input');
+    elements.uploadSubmitBtn = document.getElementById('upload-submit-btn');
     elements.cancelInspectingBtn = document.getElementById('cancel-inspecting-btn');
     elements.downloadForm = document.getElementById('download-form');
     elements.modeChips = document.querySelectorAll('.mode-chip');
@@ -67,6 +75,9 @@
     elements.profileNote = document.getElementById('profile-note');
     elements.formatChips = document.querySelectorAll('.format-chip');
     elements.bitrateSelect = document.getElementById('bitrate-select');
+    elements.videoOptionsPanel = document.getElementById('video-options-panel');
+    elements.videoContainerSelect = document.getElementById('video-container-select');
+    elements.videoResolutionSelect = document.getElementById('video-resolution-select');
     elements.qualityNote = document.getElementById('quality-note');
 
     elements.readyArtwork = document.getElementById('ready-artwork');
@@ -99,9 +110,16 @@
     elements.progressBarTrack = document.getElementById('progress-bar-track');
     elements.progressBarFill = document.getElementById('progress-bar-fill');
     elements.progressPercent = document.getElementById('progress-percent');
+    elements.dlBytes = document.getElementById('dl-bytes');
     elements.dlSpeed = document.getElementById('dl-speed');
     elements.dlEta = document.getElementById('dl-eta');
+    elements.dlTracksProgress = document.getElementById('dl-tracks-progress');
+    elements.queueAnotherBtn = document.getElementById('queue-another-btn');
     elements.cancelDownloadBtn = document.getElementById('cancel-download-btn');
+    elements.activeJobsTray = document.getElementById('active-jobs-tray');
+    elements.activeJobsCount = document.getElementById('active-jobs-count');
+    elements.activeJobsList = document.getElementById('active-jobs-list');
+    elements.trayClearDoneBtn = document.getElementById('tray-clear-done-btn');
 
     elements.completedTitle = document.getElementById('completed-title');
     elements.completedMeta = document.getElementById('completed-meta');
@@ -259,8 +277,16 @@
         },
       ];
       isDisabled = true;
-    } else if (fmt === 'mp4') {
-      options = [{ value: 'best', label: 'Original Stream Copy (MP4)' }];
+    } else if (fmt === 'mp4' || fmt === 'mkv' || fmt === 'webm') {
+      options = [
+        {
+          value: context.videoResolution === 'best' ? 'best' : `${context.videoResolution}p`,
+          label:
+            context.videoResolution === 'best'
+              ? `Best Available (${fmt.toUpperCase()})`
+              : `Max ${context.videoResolution}p (${fmt.toUpperCase()})`,
+        },
+      ];
       isDisabled = true;
     }
 
@@ -296,9 +322,14 @@
     if (profile === 'space_saver') {
       elements.qualityNote.textContent =
         'Space Saver profile: transcodes audio to compact M4A/AAC at 128 kbps.';
-    } else if (profile === 'raw_video' || format === 'mp4') {
+    } else if (profile === 'raw_video' || format === 'mp4' || format === 'mkv' || format === 'webm') {
+      const containerLabel = String(context.videoContainer || format || 'mp4').toUpperCase();
+      const resLabel =
+        context.videoResolution && context.videoResolution !== 'best'
+          ? `up to ${context.videoResolution}p`
+          : 'best available resolution';
       elements.qualityNote.textContent =
-        'Raw Video profile: preserves full MP4 video and audio streams without audio extraction.';
+        `Raw Video profile: preserves ${containerLabel} video and audio streams (${resLabel}, no upscaling).`;
     } else if (
       (format === 'm4a' || format === 'opus' || (format && format.startsWith('native_'))) &&
       (!context.quality || context.quality === 'best' || context.quality === 'native')
@@ -326,11 +357,16 @@
   }
 
   function syncFormatChipForProfile(profile) {
+    const videoFmt = context.videoContainer || 'mp4';
+    const videoQual =
+      context.videoResolution && context.videoResolution !== 'best'
+        ? `${context.videoResolution}p`
+        : 'best';
     const profileToFormat = {
       audiophile: { format: 'flac', quality: 'lossless', formatChip: 'flac' },
       standard: { format: 'mp3_320', quality: '320', formatChip: 'mp3_320' },
       space_saver: { format: 'm4a', quality: '128', formatChip: 'm4a' },
-      raw_video: { format: 'mp4', quality: 'best', formatChip: null },
+      raw_video: { format: videoFmt, quality: videoQual, formatChip: null },
     };
     const mapping = profileToFormat[profile] || profileToFormat.standard;
     context.targetFormat = mapping.format;
@@ -341,7 +377,84 @@
       : null;
     setChipGroupSelection(elements.formatChips, matchingFormatChip);
     populateBitrateOptions(context.targetFormat, context.quality);
+    updateVideoPanelState();
     updateQualityNoteForFormat(context.targetFormat, profile);
+  }
+
+  function updateVideoResolutionOptions(availableHeights) {
+    if (!elements.videoResolutionSelect) return;
+    const heights = Array.isArray(availableHeights)
+      ? availableHeights.map((h) => parseInt(h, 10)).filter((h) => !isNaN(h) && h > 0)
+      : [];
+    const maxHeight = heights.length > 0 ? Math.max(...heights) : null;
+    const options = Array.from(elements.videoResolutionSelect.options);
+    let currentStillValid = false;
+    options.forEach((opt) => {
+      if (opt.value === 'best') {
+        opt.disabled = false;
+        if (context.videoResolution === 'best') currentStillValid = true;
+        return;
+      }
+      const optHeight = parseInt(opt.value, 10);
+      const allowed = maxHeight === null || optHeight <= maxHeight;
+      opt.disabled = !allowed;
+      if (allowed && String(opt.value) === String(context.videoResolution)) {
+        currentStillValid = true;
+      }
+    });
+    if (!currentStillValid) {
+      context.videoResolution = 'best';
+      elements.videoResolutionSelect.value = 'best';
+      if (context.selectedProfile === 'raw_video') {
+        context.quality = 'best';
+        populateBitrateOptions(context.targetFormat, context.quality);
+      }
+    }
+  }
+
+  function updateVideoPanelState() {
+    if (!elements.videoOptionsPanel) return;
+    const isVideo =
+      context.selectedProfile === 'raw_video' ||
+      context.targetFormat === 'mp4' ||
+      context.targetFormat === 'mkv' ||
+      context.targetFormat === 'webm';
+    elements.videoOptionsPanel.classList.toggle('is-active', isVideo);
+    if (elements.videoContainerSelect) {
+      elements.videoContainerSelect.value = context.videoContainer || 'mp4';
+    }
+    if (elements.videoResolutionSelect) {
+      elements.videoResolutionSelect.value = context.videoResolution || 'best';
+    }
+  }
+
+  function initVideoOptions() {
+    const syncFromVideoControls = () => {
+      if (elements.videoContainerSelect) {
+        context.videoContainer = elements.videoContainerSelect.value || 'mp4';
+      }
+      if (elements.videoResolutionSelect) {
+        context.videoResolution = elements.videoResolutionSelect.value || 'best';
+      }
+      const rawVideoChip = findChipByAttr(elements.profileChips, 'data-profile', 'raw_video');
+      if (rawVideoChip) {
+        selectProfileChip(rawVideoChip);
+      } else {
+        context.selectedProfile = 'raw_video';
+        context.targetFormat = context.videoContainer;
+        context.quality =
+          context.videoResolution === 'best' ? 'best' : `${context.videoResolution}p`;
+      }
+      updateVideoPanelState();
+    };
+
+    if (elements.videoContainerSelect) {
+      elements.videoContainerSelect.addEventListener('change', syncFromVideoControls);
+    }
+    if (elements.videoResolutionSelect) {
+      elements.videoResolutionSelect.addEventListener('change', syncFromVideoControls);
+    }
+    updateVideoPanelState();
   }
 
   function updateReadyQualityDisclosure() {
@@ -498,6 +611,7 @@
     }
 
     populateBitrateOptions(context.targetFormat, context.quality);
+    updateVideoPanelState();
     updateQualityNoteForFormat(context.targetFormat, context.selectedProfile);
     updateReadyQualityDisclosure();
   }
@@ -566,6 +680,99 @@
       if (!url) return;
       await handleMetadataInspection(url);
     });
+
+    if (elements.uploadSubmitBtn) {
+      elements.uploadSubmitBtn.addEventListener('click', handleMediaUploadSubmit);
+    }
+  }
+
+  async function handleMediaUploadSubmit() {
+    if (!elements.mediaUploadInput || context.isSubmittingJob) return;
+    const file = elements.mediaUploadInput.files && elements.mediaUploadInput.files[0];
+    if (!file) {
+      showError('Please choose an audio or video file to upload.');
+      return;
+    }
+
+    const maxBytes = 512 * 1024 * 1024;
+    if (file.size > maxBytes) {
+      showError('Selected file exceeds the 512 MB upload size limit.');
+      return;
+    }
+
+    context.isSubmittingJob = true;
+    if (elements.uploadSubmitBtn) {
+      elements.uploadSubmitBtn.disabled = true;
+      elements.uploadSubmitBtn.textContent = 'Uploading...';
+    }
+
+    setState(States.DOWNLOADING);
+    elements.dlTitle.textContent = file.name;
+    elements.dlStatusText.textContent = 'Uploading & converting local media...';
+    elements.progressBarFill.style.width = '10%';
+    elements.progressPercent.textContent = '10%';
+    if (elements.progressBarTrack) {
+      elements.progressBarTrack.setAttribute('aria-valuenow', '10');
+    }
+
+    try {
+      const formData = new FormData();
+      formData.append('file', file);
+      formData.append('format', context.targetFormat || 'mp3_320');
+      formData.append('quality', context.quality || '320');
+      if (context.selectedProfile) {
+        formData.append('profile', context.selectedProfile);
+      }
+      const isVideoJob =
+        context.selectedProfile === 'raw_video' ||
+        ['mp4', 'mkv', 'webm'].includes(String(context.targetFormat || '').toLowerCase());
+      if (isVideoJob) {
+        formData.append('video_container', context.videoContainer || context.targetFormat || 'mp4');
+        formData.append(
+          'video_resolution',
+          context.videoResolution && context.videoResolution !== 'best'
+            ? `${context.videoResolution}p`
+            : 'best'
+        );
+      }
+
+      const res = await fetch('/api/v1/uploads/jobs', {
+        method: 'POST',
+        body: formData,
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        showError(json?.detail?.message || `Upload failed (HTTP ${res.status}).`);
+        return;
+      }
+
+      context.currentJobId = json.data.job_id;
+      if (elements.dlStatusText) {
+        const qPos = json.data.queue_position;
+        elements.dlStatusText.textContent = qPos
+          ? `Status: queued (#${qPos} in queue)`
+          : 'Status: queued';
+      }
+      startTrackingJob(context.currentJobId, {
+        title:
+          (elements.metaTitle && elements.metaTitle.value.trim()) ||
+          (file && file.name) ||
+          'Uploaded Media',
+        format: context.targetFormat,
+        quality: context.quality,
+        status: json.data.status || 'queued',
+        queuePosition: json.data.queue_position || null,
+      });
+    } catch (err) {
+      console.error('Media upload failed:', err);
+      showError('Network error while uploading media file.');
+    } finally {
+      context.isSubmittingJob = false;
+      if (elements.uploadSubmitBtn) {
+        elements.uploadSubmitBtn.disabled = false;
+        elements.uploadSubmitBtn.textContent = 'Upload & Convert';
+      }
+    }
   }
 
   // Metadata Inspection Action with Bounded Timeout & AbortController (CRIT-07, HIGH-06)
@@ -675,6 +882,7 @@
       elements.readyDuration.textContent = formatDuration(data.duration_seconds || 0);
     }
 
+    updateVideoResolutionOptions(data.available_video_heights || []);
     updateReadyQualityDisclosure();
 
     if (data.thumbnail_url) {
@@ -1044,6 +1252,9 @@
     }
 
     try {
+      const isVideoJob =
+        context.selectedProfile === 'raw_video' ||
+        ['mp4', 'mkv', 'webm'].includes(String(context.targetFormat || '').toLowerCase());
       const payload = {
         url: context.metadata.url,
         format: context.targetFormat,
@@ -1057,7 +1268,34 @@
           Object.keys(context.playlistTrackOverrides).length > 0
             ? context.playlistTrackOverrides
             : null,
+        tracks: Array.isArray(context.metadata.tracks)
+          ? context.metadata.tracks
+              .filter(
+                (t) =>
+                  !context.metadata.is_playlist ||
+                  context.selectedTrackIndices.includes(t.index)
+              )
+              .map((t) => ({
+                index: t.index,
+                title:
+                  (context.playlistTrackOverrides[t.index] &&
+                    context.playlistTrackOverrides[t.index].title) ||
+                  t.title ||
+                  `Track ${t.index}`,
+                duration_seconds: t.duration_seconds || 0,
+              }))
+          : null,
       };
+      if (isVideoJob) {
+        payload.video_container = context.videoContainer || context.targetFormat || 'mp4';
+        payload.video_resolution =
+          context.videoResolution && context.videoResolution !== 'best'
+            ? `${context.videoResolution}p`
+            : 'best';
+        if (Array.isArray(context.metadata.available_video_heights)) {
+          payload.available_heights = context.metadata.available_video_heights;
+        }
+      }
 
       const response = await fetch('/api/v1/jobs', {
         method: 'POST',
@@ -1073,7 +1311,21 @@
       }
 
       context.currentJobId = json.data.job_id;
-      connectSSE(context.currentJobId);
+      if (elements.dlStatusText) {
+        const qPos = json.data.queue_position;
+        elements.dlStatusText.textContent = qPos
+          ? `Status: queued (#${qPos} in queue)`
+          : 'Status: queued';
+      }
+      startTrackingJob(context.currentJobId, {
+        title: displayTitle,
+        format: isVideoJob
+          ? context.videoContainer || context.targetFormat || 'mp4'
+          : context.targetFormat,
+        quality: isVideoJob ? context.videoResolution || 'best' : context.quality,
+        status: json.data.status || 'queued',
+        queuePosition: json.data.queue_position || null,
+      });
     } catch (err) {
       showError('Failed to initiate job submission.');
     } finally {
@@ -1085,40 +1337,325 @@
     }
   }
 
-  // Real-Time SSE Listener
-  function connectSSE(jobId) {
-    if (context.eventSource) {
-      context.eventSource.close();
+  // Per-Job Multi-Stream Manager (M31)
+  function stopJobStream(jobId, deferCloseMs = 0) {
+    const entry = activeJobs.get(jobId);
+    if (!entry) return;
+    if (entry.pollInterval) {
+      clearInterval(entry.pollInterval);
+      entry.pollInterval = null;
+    }
+    entry.sseActive = false;
+    const es = entry.eventSource;
+    entry.eventSource = null;
+    if (es) {
+      es.onmessage = null;
+      es.onerror = () => {
+        try {
+          es.close();
+        } catch (_err) {
+          // ignore
+        }
+      };
+      if (deferCloseMs > 0) {
+        setTimeout(() => {
+          try {
+            es.close();
+          } catch (_err) {
+            // ignore
+          }
+        }, deferCloseMs);
+      } else {
+        try {
+          es.close();
+        } catch (_err) {
+          // ignore
+        }
+      }
+    }
+  }
+
+  function stopTrackingJob(jobId, options = {}) {
+    stopJobStream(jobId);
+    if (options.remove) {
+      activeJobs.delete(jobId);
+    }
+    if (context.currentJobId === jobId && options.remove) {
+      context.eventSource = null;
+      context.ssePollInterval = null;
+    }
+    renderActiveJobsTray();
+  }
+
+  function applyTrackedJobEvent(jobId, data) {
+    const entry = activeJobs.get(jobId);
+    if (!entry || !data) return;
+
+    const status = data.status || data.stage || entry.status || 'downloading';
+    entry.status = status;
+    entry.progress =
+      typeof data.progress === 'number' ? Math.min(100, Math.max(0, data.progress)) : entry.progress;
+    const rawTitle = data.current_title || data.title;
+    if (
+      rawTitle &&
+      status !== 'failed' &&
+      status !== 'cancelled' &&
+      rawTitle !== 'Cancelled' &&
+      rawTitle !== 'Preparing download...'
+    ) {
+      entry.title = rawTitle;
+    }
+    entry.speed = data.speed !== undefined && data.speed !== null ? data.speed : entry.speed;
+    entry.eta = data.eta !== undefined ? data.eta : entry.eta;
+    if (data.downloaded_bytes !== undefined) entry.downloadedBytes = data.downloaded_bytes;
+    if (data.total_bytes !== undefined) entry.totalBytes = data.total_bytes;
+    if (data.file_size !== undefined) entry.fileSize = data.file_size;
+    entry.queuePosition = status === 'queued' ? data.queue_position || entry.queuePosition : null;
+    if (Array.isArray(data.tracks)) entry.tracks = data.tracks;
+    if (data.error_message) entry.errorMessage = data.error_message;
+
+    const isTerminal = TERMINAL_JOB_STATES.has(status);
+    if (isTerminal) {
+      stopJobStream(jobId, 200);
+      fetchLibraryJobs();
     }
 
-    const sseUrl = `/api/v1/jobs/${jobId}/events`;
-    context.eventSource = new EventSource(sseUrl);
+    renderActiveJobsTray();
 
-    context.eventSource.onmessage = (event) => {
+    if (context.currentJobId === jobId) {
+      updateProgressUI(data);
+      if (status === 'completed') {
+        renderCompletedState(data, jobId);
+      } else if (status === 'failed') {
+        showError(data.error_message || 'Download task failed.');
+      } else if (status === 'cancelled') {
+        setState(States.CANCELLED);
+      }
+    }
+  }
+
+  function focusTrackedJob(jobId) {
+    const entry = activeJobs.get(jobId);
+    if (!entry) return;
+    context.currentJobId = jobId;
+    const snapshot = {
+      job_id: entry.jobId,
+      status: entry.status,
+      progress: entry.progress,
+      speed: entry.speed,
+      eta: entry.eta,
+      downloaded_bytes: entry.downloadedBytes,
+      total_bytes: entry.totalBytes,
+      file_size: entry.fileSize,
+      queue_position: entry.queuePosition,
+      current_title: entry.title,
+      title: entry.title,
+      tracks: entry.tracks,
+      error_message: entry.errorMessage,
+    };
+
+    if (entry.status === 'completed') {
+      renderCompletedState(snapshot, jobId);
+    } else if (entry.status === 'failed') {
+      showError(entry.errorMessage || 'Download task failed.');
+    } else if (entry.status === 'cancelled') {
+      setState(States.CANCELLED);
+    } else {
+      setState(States.DOWNLOADING);
+      updateProgressUI(snapshot);
+    }
+    renderActiveJobsTray();
+  }
+
+  function renderActiveJobsTray() {
+    if (!elements.activeJobsTray || !elements.activeJobsList) return;
+    if (activeJobs.size === 0) {
+      elements.activeJobsTray.style.display = 'none';
+      elements.activeJobsList.replaceChildren();
+      if (elements.activeJobsCount) elements.activeJobsCount.textContent = '0';
+      return;
+    }
+
+    elements.activeJobsTray.style.display = 'block';
+    let runningCount = 0;
+    const cards = [];
+
+    activeJobs.forEach((entry) => {
+      const isTerminal = TERMINAL_JOB_STATES.has(entry.status);
+      if (!isTerminal) runningCount += 1;
+
+      const card = document.createElement('div');
+      card.className = 'active-job-card';
+      if (entry.jobId === context.currentJobId) {
+        card.classList.add('is-focused');
+      }
+      card.setAttribute('data-job-id', entry.jobId);
+      card.setAttribute('data-job-status', entry.status || 'queued');
+      card.setAttribute('data-sse-active', String(Boolean(entry.sseActive)));
+
+      const topRow = document.createElement('div');
+      topRow.className = 'active-job-top';
+
+      const titleSpan = document.createElement('span');
+      titleSpan.className = 'active-job-title';
+      titleSpan.textContent = entry.title || 'Media Download';
+
+      const badge = document.createElement('span');
+      const statusToken = normalizeStatusToken(entry.status || 'queued', 'queued');
+      badge.className = `status-badge status-${statusToken}`;
+      badge.textContent =
+        entry.status === 'queued' && entry.queuePosition
+          ? `queued #${entry.queuePosition}`
+          : entry.status || 'queued';
+
+      topRow.appendChild(titleSpan);
+      topRow.appendChild(badge);
+      card.appendChild(topRow);
+
+      const barTrack = document.createElement('div');
+      barTrack.className = 'progress-bar-track';
+      const barFill = document.createElement('div');
+      barFill.className = 'progress-bar-fill';
+      const pct = entry.status === 'completed' ? 100 : Math.round(entry.progress || 0);
+      barFill.style.width = `${pct}%`;
+      barTrack.appendChild(barFill);
+      card.appendChild(barTrack);
+
+      const metaRow = document.createElement('div');
+      metaRow.className = 'active-job-meta';
+      const leftMeta = document.createElement('span');
+      leftMeta.textContent = `${pct}% • ${String(entry.format || 'mp3').toUpperCase()}`;
+      const rightMeta = document.createElement('span');
+      if (entry.status === 'completed') {
+        const finalSize = entry.fileSize || entry.totalBytes || entry.downloadedBytes;
+        rightMeta.textContent = finalSize ? formatBytes(finalSize) : 'Ready';
+      } else if (!isTerminal) {
+        rightMeta.textContent = formatSpeedText(entry.speed);
+      } else {
+        rightMeta.textContent = entry.status;
+      }
+      metaRow.appendChild(leftMeta);
+      metaRow.appendChild(rightMeta);
+      card.appendChild(metaRow);
+
+      const actionsRow = document.createElement('div');
+      actionsRow.className = 'active-job-actions';
+
+      const focusBtn = document.createElement('button');
+      focusBtn.type = 'button';
+      focusBtn.className = 'btn btn-secondary btn-sm tray-focus-btn';
+      focusBtn.textContent = 'View';
+      focusBtn.addEventListener('click', () => focusTrackedJob(entry.jobId));
+      actionsRow.appendChild(focusBtn);
+
+      if (!isTerminal) {
+        const cancelBtn = document.createElement('button');
+        cancelBtn.type = 'button';
+        cancelBtn.className = 'btn btn-danger-outline btn-sm tray-cancel-btn';
+        cancelBtn.textContent = 'Cancel';
+        cancelBtn.addEventListener('click', () => cancelDownload(entry.jobId, cancelBtn));
+        actionsRow.appendChild(cancelBtn);
+      } else {
+        if (entry.status === 'completed') {
+          const dlLink = document.createElement('a');
+          dlLink.className = 'btn btn-primary btn-sm tray-download-link';
+          const safeHref = sanitizeDownloadPath(
+            `/api/v1/downloads/${encodeURIComponent(entry.jobId)}/file`
+          );
+          if (safeHref) {
+            dlLink.href = safeHref;
+            dlLink.setAttribute('download', '');
+          }
+          dlLink.textContent = 'Download';
+          actionsRow.appendChild(dlLink);
+        }
+        const dismissBtn = document.createElement('button');
+        dismissBtn.type = 'button';
+        dismissBtn.className = 'btn btn-secondary btn-sm tray-dismiss-btn';
+        dismissBtn.textContent = 'Dismiss';
+        dismissBtn.addEventListener('click', () => stopTrackingJob(entry.jobId, { remove: true }));
+        actionsRow.appendChild(dismissBtn);
+      }
+
+      card.appendChild(actionsRow);
+      cards.push(card);
+    });
+
+    if (elements.activeJobsCount) {
+      elements.activeJobsCount.textContent =
+        runningCount > 0 ? `${runningCount} active` : `${activeJobs.size} done`;
+    }
+    elements.activeJobsList.replaceChildren(...cards);
+  }
+
+  function startTrackingJob(jobId, initialMeta = {}) {
+    if (!jobId) return;
+    const prev = activeJobs.get(jobId);
+    if (prev) {
+      stopJobStream(jobId);
+    }
+
+    const entry = {
+      jobId,
+      title: initialMeta.title || prev?.title || 'Media Download',
+      format: initialMeta.format || prev?.format || context.targetFormat || 'mp3',
+      quality: initialMeta.quality || prev?.quality || context.quality || 'best',
+      status: initialMeta.status || 'queued',
+      progress: 0,
+      speed: 0,
+      eta: null,
+      downloadedBytes: null,
+      totalBytes: null,
+      fileSize: null,
+      queuePosition: initialMeta.queuePosition || null,
+      tracks: null,
+      errorMessage: null,
+      eventSource: null,
+      pollInterval: null,
+      sseActive: true,
+    };
+    activeJobs.set(jobId, entry);
+    renderActiveJobsTray();
+
+    const sseUrl = `/api/v1/jobs/${encodeURIComponent(jobId)}/events`;
+    const es = new EventSource(sseUrl);
+    entry.eventSource = es;
+    if (context.currentJobId === jobId) {
+      context.eventSource = es;
+    }
+
+    es.onmessage = (event) => {
       try {
         const data = JSON.parse(event.data);
-        updateProgressUI(data);
-
-        if (data.status === 'completed') {
-          closeSSE();
-          renderCompletedState(data);
-        } else if (data.status === 'failed') {
-          closeSSE();
-          showError(data.error_message || 'Download task failed.');
-        } else if (data.status === 'cancelled') {
-          closeSSE();
-          setState(States.CANCELLED);
-        }
+        applyTrackedJobEvent(jobId, data);
       } catch (e) {
         console.error('Error parsing SSE event:', e);
       }
     };
 
-    context.eventSource.onerror = () => {
-      console.warn('SSE connection interrupted, falling back to polling...');
-      closeSSE();
+    es.onerror = () => {
+      const currentEntry = activeJobs.get(jobId);
+      if (!currentEntry || TERMINAL_JOB_STATES.has(currentEntry.status)) {
+        stopJobStream(jobId);
+        renderActiveJobsTray();
+        return;
+      }
+      console.warn('SSE connection interrupted, falling back to polling for job', jobId);
+      if (currentEntry.eventSource) {
+        currentEntry.eventSource.close();
+        currentEntry.eventSource = null;
+      }
       startPollingFallback(jobId);
     };
+  }
+
+  // Real-Time SSE Listener (delegates to multi-job tracker for focused job)
+  function connectSSE(jobId) {
+    startTrackingJob(jobId, {
+      title: context.metadata?.title || elements.dlTitle?.textContent || 'Media Download',
+      format: context.targetFormat,
+      quality: context.quality,
+    });
   }
 
   // Maximum retry parameters for SSE polling fallback (CRIT-02)
@@ -1128,77 +1665,155 @@
   const POLL_INTERVAL_MS = 2000;
 
   function startPollingFallback(jobId) {
-    if (context.ssePollInterval) {
-      clearInterval(context.ssePollInterval);
-      context.ssePollInterval = null;
+    const entry = activeJobs.get(jobId);
+    if (entry && entry.pollInterval) {
+      clearInterval(entry.pollInterval);
+      entry.pollInterval = null;
     }
 
     let consecutiveErrors = 0;
     let consecutive404s = 0;
     let pollAttempts = 0;
 
-    context.ssePollInterval = setInterval(async () => {
+    const timerId = setInterval(async () => {
+      const tracked = activeJobs.get(jobId);
+      if (!tracked || TERMINAL_JOB_STATES.has(tracked.status)) {
+        clearInterval(timerId);
+        if (tracked) {
+          tracked.pollInterval = null;
+          tracked.sseActive = false;
+          renderActiveJobsTray();
+        }
+        return;
+      }
+
       pollAttempts += 1;
       if (pollAttempts > MAX_POLL_ATTEMPTS) {
-        closeSSE();
-        showError('Download monitoring timed out. Please verify the download or retry.');
+        stopJobStream(jobId);
+        tracked.status = 'failed';
+        tracked.errorMessage = 'Download monitoring timed out.';
+        renderActiveJobsTray();
+        if (context.currentJobId === jobId) {
+          showError('Download monitoring timed out. Please verify the download or retry.');
+        }
         return;
       }
 
       try {
-        const res = await fetch(`/api/v1/jobs/${jobId}`);
+        const res = await fetch(`/api/v1/jobs/${encodeURIComponent(jobId)}`);
         const json = await res.json();
         if (res.ok && json.data) {
-          // Reset error counters on successful status response
           consecutiveErrors = 0;
           consecutive404s = 0;
-
-          const data = json.data;
-          updateProgressUI(data);
-
-          if (data.status === 'completed') {
-            closeSSE();
-            renderCompletedState(data);
-          } else if (data.status === 'failed') {
-            closeSSE();
-            showError(data.error_message || 'Download task failed.');
-          } else if (data.status === 'cancelled') {
-            closeSSE();
-            setState(States.CANCELLED);
-          }
+          applyTrackedJobEvent(jobId, json.data);
         } else if (res.status === 404) {
           consecutive404s += 1;
           if (consecutive404s >= MAX_POLL_404_RETRIES) {
-            closeSSE();
-            showError('Download job was not found or has expired. Please try again.');
+            stopJobStream(jobId);
+            tracked.status = 'failed';
+            tracked.errorMessage = 'Download job was not found or has expired.';
+            renderActiveJobsTray();
+            if (context.currentJobId === jobId) {
+              showError('Download job was not found or has expired. Please try again.');
+            }
           }
         } else {
           consecutiveErrors += 1;
           if (consecutiveErrors >= MAX_POLL_FAILURES) {
-            closeSSE();
-            showError('Server error while checking download progress. Please try again later.');
+            stopJobStream(jobId);
+            tracked.status = 'failed';
+            tracked.errorMessage = 'Server error while checking download progress.';
+            renderActiveJobsTray();
+            if (context.currentJobId === jobId) {
+              showError('Server error while checking download progress. Please try again later.');
+            }
           }
         }
       } catch (err) {
         console.error('Polling error:', err);
         consecutiveErrors += 1;
         if (consecutiveErrors >= MAX_POLL_FAILURES) {
-          closeSSE();
-          showError('Lost network connection to server. Please check your connection.');
+          stopJobStream(jobId);
+          tracked.status = 'failed';
+          tracked.errorMessage = 'Lost network connection to server.';
+          renderActiveJobsTray();
+          if (context.currentJobId === jobId) {
+            showError('Lost network connection to server. Please check your connection.');
+          }
         }
       }
     }, POLL_INTERVAL_MS);
+
+    if (entry) {
+      entry.pollInterval = timerId;
+    }
+    if (context.currentJobId === jobId) {
+      context.ssePollInterval = timerId;
+    }
   }
 
-  function closeSSE() {
-    if (context.eventSource) {
-      context.eventSource.close();
-      context.eventSource = null;
+  function closeSSE(targetJobId = null) {
+    const jid = targetJobId || context.currentJobId;
+    if (jid && activeJobs.has(jid)) {
+      stopJobStream(jid);
+      renderActiveJobsTray();
     }
-    if (context.ssePollInterval) {
-      clearInterval(context.ssePollInterval);
-      context.ssePollInterval = null;
+    if (!targetJobId || targetJobId === context.currentJobId) {
+      if (context.eventSource) {
+        context.eventSource.close();
+        context.eventSource = null;
+      }
+      if (context.ssePollInterval) {
+        clearInterval(context.ssePollInterval);
+        context.ssePollInterval = null;
+      }
     }
+  }
+
+  function renderLiveTrackStatuses(tracks) {
+    if (!elements.dlTracksProgress) return;
+    if (!Array.isArray(tracks) || tracks.length <= 1) {
+      elements.dlTracksProgress.style.display = 'none';
+      elements.dlTracksProgress.replaceChildren();
+      return;
+    }
+    elements.dlTracksProgress.style.display = 'flex';
+    const rows = tracks.map((t) => {
+      const row = document.createElement('div');
+      row.className = 'dl-track-row';
+      const titleSpan = document.createElement('span');
+      titleSpan.className = 'dl-track-title';
+      titleSpan.textContent = `${t.track_index}. ${t.track_title || `Track ${t.track_index}`}`;
+      const badge = document.createElement('span');
+      const statusToken = normalizeStatusToken(t.status || 'pending', 'pending');
+      badge.className = `status-badge status-${statusToken}`;
+      badge.textContent = t.status || 'pending';
+      row.appendChild(titleSpan);
+      row.appendChild(badge);
+      return row;
+    });
+    elements.dlTracksProgress.replaceChildren(...rows);
+  }
+
+  function formatBytes(bytes) {
+    if (bytes === null || bytes === undefined || Number.isNaN(Number(bytes))) {
+      return '0 B';
+    }
+    const num = Number(bytes);
+    if (num <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    const idx = Math.min(units.length - 1, Math.floor(Math.log(num) / Math.log(1024)));
+    const scaled = num / Math.pow(1024, idx);
+    return `${idx === 0 ? scaled.toFixed(0) : scaled.toFixed(1)} ${units[idx]}`;
+  }
+
+  function formatSpeedText(speedBytes) {
+    if (!speedBytes || Number(speedBytes) <= 0) return '0.0 MB/s';
+    const mbps = Number(speedBytes) / (1024 * 1024);
+    if (mbps < 0.1) {
+      return `${(Number(speedBytes) / 1024).toFixed(1)} KB/s`;
+    }
+    return `${mbps.toFixed(1)} MB/s`;
   }
 
   function updateProgressUI(data) {
@@ -1214,29 +1829,53 @@
       elements.dlTitle.textContent = data.current_title;
     }
 
-    elements.dlStatusText.textContent = `Status: ${data.status || 'downloading'}`;
-
-    if (data.speed) {
-      const mbps = (data.speed / (1024 * 1024)).toFixed(1);
-      elements.dlSpeed.textContent = `${mbps} MB/s`;
+    const jobStatus = data.status || 'downloading';
+    if (jobStatus === 'queued' && data.queue_position) {
+      elements.dlStatusText.textContent = `Status: queued (#${data.queue_position} in queue)`;
+    } else {
+      elements.dlStatusText.textContent = `Status: ${jobStatus}`;
     }
 
-    if (data.eta !== undefined) {
+    if (elements.dlBytes) {
+      const dlBytes = data.downloaded_bytes;
+      const totBytes = data.total_bytes || data.file_size;
+      if (dlBytes !== undefined && dlBytes !== null && totBytes !== undefined && totBytes !== null && totBytes > 0) {
+        elements.dlBytes.textContent = `${formatBytes(dlBytes)} / ${formatBytes(totBytes)}`;
+      } else if (dlBytes !== undefined && dlBytes !== null && dlBytes > 0) {
+        elements.dlBytes.textContent = formatBytes(dlBytes);
+      } else {
+        elements.dlBytes.textContent = '0 B';
+      }
+    }
+
+    if (data.speed !== undefined && data.speed !== null) {
+      elements.dlSpeed.textContent = formatSpeedText(data.speed);
+    }
+
+    if (data.eta !== undefined && data.eta !== null) {
       elements.dlEta.textContent = `ETA: ${data.eta}s`;
+    } else {
+      elements.dlEta.textContent = 'ETA: --s';
+    }
+
+    if (Array.isArray(data.tracks)) {
+      renderLiveTrackStatuses(data.tracks);
     }
   }
 
   // Cancel Download Handler
-  async function cancelDownload() {
-    if (!context.currentJobId) return;
+  async function cancelDownload(targetJobId = null, customBtn = null) {
+    const jobId = targetJobId || context.currentJobId;
+    if (!jobId) return;
 
-    if (elements.cancelDownloadBtn) {
-      elements.cancelDownloadBtn.disabled = true;
-      elements.cancelDownloadBtn.textContent = 'Cancelling...';
+    const btn = customBtn || (jobId === context.currentJobId ? elements.cancelDownloadBtn : null);
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Cancelling...';
     }
 
     try {
-      const response = await fetch(`/api/v1/jobs/${context.currentJobId}/cancel`, {
+      const response = await fetch(`/api/v1/jobs/${encodeURIComponent(jobId)}/cancel`, {
         method: 'POST',
       });
       let json = null;
@@ -1250,41 +1889,62 @@
         const msg =
           json?.detail?.message || `Failed to cancel download (HTTP ${response.status}).`;
         if (response.status === 404) {
-          closeSSE();
-          showError(msg);
-        } else if (elements.dlStatusText) {
+          closeSSE(jobId);
+          const tracked = activeJobs.get(jobId);
+          if (tracked) {
+            tracked.status = 'cancelled';
+            renderActiveJobsTray();
+          }
+          if (jobId === context.currentJobId) {
+            showError(msg);
+          }
+        } else if (jobId === context.currentJobId && elements.dlStatusText) {
           elements.dlStatusText.textContent = msg;
-        } else {
+        } else if (jobId === context.currentJobId) {
           showError(msg);
         }
         return;
       }
 
-      closeSSE();
-      setState(States.CANCELLED);
+      closeSSE(jobId);
+      const tracked = activeJobs.get(jobId);
+      if (tracked) {
+        tracked.status = 'cancelled';
+        tracked.sseActive = false;
+        renderActiveJobsTray();
+      }
+      if (jobId === context.currentJobId) {
+        setState(States.CANCELLED);
+      }
+      fetchLibraryJobs();
     } catch (err) {
       console.error('Cancellation error:', err);
-      if (elements.dlStatusText) {
+      if (jobId === context.currentJobId && elements.dlStatusText) {
         elements.dlStatusText.textContent =
           'Network error while cancelling download. Please try again.';
       }
     } finally {
-      if (elements.cancelDownloadBtn) {
-        elements.cancelDownloadBtn.disabled = false;
-        elements.cancelDownloadBtn.textContent = 'Cancel Download';
+      if (btn && btn.isConnected) {
+        btn.disabled = false;
+        btn.textContent = customBtn ? 'Cancel' : 'Cancel Download';
       }
     }
   }
 
   // Render Completed State
-  function renderCompletedState(data) {
+  function renderCompletedState(data, targetJobId = null) {
+    const targetId = targetJobId || data?.job_id || context.currentJobId || '';
+    const tracked = activeJobs.get(targetId);
     setState(States.COMPLETED);
     elements.completedTitle.textContent =
-      data.title || data.current_title || context.metadata?.title || 'Completed Audio File';
-    elements.completedMeta.textContent = `Format: ${context.targetFormat.toUpperCase()} • Status: Ready`;
+      data.title || data.current_title || tracked?.title || context.metadata?.title || 'Completed Audio File';
+    const finalSize = data.file_size || data.total_bytes || data.downloaded_bytes;
+    const sizeLabel = finalSize ? ` • Size: ${formatBytes(finalSize)}` : '';
+    const fmtLabel = String(tracked?.format || context.targetFormat || 'mp3').toUpperCase();
+    elements.completedMeta.textContent = `Format: ${fmtLabel} • Status: Ready${sizeLabel}`;
 
     const downloadUrl = sanitizeDownloadPath(
-      `/api/v1/downloads/${encodeURIComponent(context.currentJobId || '')}/file`
+      `/api/v1/downloads/${encodeURIComponent(targetId)}/file`
     );
     if (downloadUrl) {
       elements.fileDownloadLink.href = downloadUrl;
@@ -1299,9 +1959,12 @@
     elements.errorMessage.textContent = msg || 'An unexpected error occurred.';
   }
 
-  // Reset to Idle
-  function resetToIdle() {
-    closeSSE();
+  // Reset to Idle (keeps multi-job background streams running unless explicitly cleared)
+  function resetToIdle(options = {}) {
+    if (!options.keepTracking) {
+      context.eventSource = null;
+      context.ssePollInterval = null;
+    }
     if (context.inspectAbortController) {
       context.inspectAbortController.abort('user_cancelled');
       context.inspectAbortController = null;
@@ -1318,6 +1981,10 @@
     if (elements.metaArtist) elements.metaArtist.value = '';
     if (elements.metaAlbum) elements.metaAlbum.value = '';
     if (elements.metaYear) elements.metaYear.value = '';
+    if (elements.dlTracksProgress) {
+      elements.dlTracksProgress.replaceChildren();
+      elements.dlTracksProgress.style.display = 'none';
+    }
 
     if (elements.submitBtn) {
       elements.submitBtn.disabled = false;
@@ -1333,6 +2000,7 @@
     }
 
     setState(States.IDLE);
+    renderActiveJobsTray();
   }
 
   // Helper Formatter
@@ -1359,10 +2027,24 @@
       });
     }
     elements.startDownloadBtn.addEventListener('click', startDownload);
-    elements.cancelDownloadBtn.addEventListener('click', cancelDownload);
-    elements.resetBtn.addEventListener('click', resetToIdle);
-    elements.errorRetryBtn.addEventListener('click', resetToIdle);
-    elements.cancelledResetBtn.addEventListener('click', resetToIdle);
+    if (elements.queueAnotherBtn) {
+      elements.queueAnotherBtn.addEventListener('click', () => resetToIdle({ keepTracking: true }));
+    }
+    elements.cancelDownloadBtn.addEventListener('click', () => cancelDownload());
+    if (elements.trayClearDoneBtn) {
+      elements.trayClearDoneBtn.addEventListener('click', () => {
+        activeJobs.forEach((entry, jid) => {
+          if (TERMINAL_JOB_STATES.has(entry.status)) {
+            stopJobStream(jid);
+            activeJobs.delete(jid);
+          }
+        });
+        renderActiveJobsTray();
+      });
+    }
+    elements.resetBtn.addEventListener('click', () => resetToIdle({ keepTracking: true }));
+    elements.errorRetryBtn.addEventListener('click', () => resetToIdle({ keepTracking: true }));
+    elements.cancelledResetBtn.addEventListener('click', () => resetToIdle({ keepTracking: true }));
   }
 
   function closeMobileNav(returnFocus = false) {
@@ -1773,11 +2455,12 @@
       tdStatus.appendChild(statusBadge);
       tr.appendChild(tdStatus);
 
-      // Column 4: Tracks
+      // Column 4: Tracks / Size
       const tdTracks = document.createElement('td');
       const tracksSpan = document.createElement('span');
       tracksSpan.style.fontSize = '0.85rem';
-      tracksSpan.textContent = isPlaylist ? `${trackCount} tracks` : '1 track';
+      const sizeSuffix = job.file_size ? ` • ${formatBytes(job.file_size)}` : '';
+      tracksSpan.textContent = `${isPlaylist ? `${trackCount} tracks` : '1 track'}${sizeSuffix}`;
       tdTracks.appendChild(tracksSpan);
       tr.appendChild(tdTracks);
 
@@ -2052,6 +2735,9 @@
       detailGrid.appendChild(
         createModalDetailItem('Format / Quality', `${job.format || ''} (${job.quality || ''})`)
       );
+      if (job.file_size) {
+        detailGrid.appendChild(createModalDetailItem('File Size', formatBytes(job.file_size)));
+      }
 
       detailGrid.appendChild(
         createModalDetailItem(
@@ -2117,16 +2803,47 @@
           const row = document.createElement('div');
           row.className = 'modal-track-row';
 
+          const titleWrap = document.createElement('div');
+          titleWrap.style.display = 'flex';
+          titleWrap.style.flexDirection = 'column';
+          titleWrap.style.minWidth = '0';
+
           const titleSpan = document.createElement('span');
           titleSpan.textContent = `${t.track_index}. ${t.track_title || ''}`;
+          titleWrap.appendChild(titleSpan);
+
+          if (t.status === 'failed' && t.error_message) {
+            const errSpan = document.createElement('span');
+            errSpan.style.fontSize = '0.72rem';
+            errSpan.style.color = 'var(--error-text, var(--text-muted))';
+            errSpan.textContent = String(t.error_message);
+            titleWrap.appendChild(errSpan);
+          }
+
+          const rightControls = document.createElement('div');
+          rightControls.style.display = 'flex';
+          rightControls.style.alignItems = 'center';
+          rightControls.style.gap = '0.4rem';
 
           const trackStatusText = t.status || 'pending';
           const trackBadge = document.createElement('span');
           trackBadge.className = `status-badge status-${normalizeStatusToken(trackStatusText, 'pending')}`;
           trackBadge.textContent = trackStatusText;
+          rightControls.appendChild(trackBadge);
 
-          row.appendChild(titleSpan);
-          row.appendChild(trackBadge);
+          if (t.status === 'failed') {
+            const retryTrackBtn = document.createElement('button');
+            retryTrackBtn.type = 'button';
+            retryTrackBtn.className = 'btn btn-secondary btn-sm retry-track-btn';
+            retryTrackBtn.textContent = 'Retry Track';
+            retryTrackBtn.addEventListener('click', () => {
+              retrySingleTrack(job.id, t.track_index, retryTrackBtn);
+            });
+            rightControls.appendChild(retryTrackBtn);
+          }
+
+          row.appendChild(titleWrap);
+          row.appendChild(rightControls);
           trackList.appendChild(row);
         });
 
@@ -2190,6 +2907,41 @@
     closeAccessibleModal(elements.jobDetailsModal);
   }
 
+  async function retrySingleTrack(jobId, trackIndex, btnEl) {
+    if (!jobId || trackIndex === undefined || trackIndex === null) return;
+    if (btnEl) {
+      btnEl.disabled = true;
+      btnEl.textContent = 'Retrying...';
+    }
+    try {
+      const res = await fetch(
+        `/api/v1/jobs/${encodeURIComponent(jobId)}/tracks/${encodeURIComponent(trackIndex)}/retry`,
+        { method: 'POST' }
+      );
+      const json = await res.json();
+      if (!res.ok) {
+        showLibraryFeedback(json?.detail?.message || `Failed to retry track ${trackIndex}.`, true);
+        return;
+      }
+      closeJobDetailsModal();
+      context.currentJobId = jobId;
+      setState(States.DOWNLOADING);
+      if (elements.dlStatusText) {
+        elements.dlStatusText.textContent = `Retrying track #${trackIndex}...`;
+      }
+      startTrackingJob(jobId, { title: `Track #${trackIndex} Retry`, status: 'downloading' });
+      fetchLibraryJobs();
+    } catch (err) {
+      console.error('Error retrying track:', err);
+      showLibraryFeedback('Network error while retrying track.', true);
+    } finally {
+      if (btnEl && btnEl.isConnected) {
+        btnEl.disabled = false;
+        btnEl.textContent = 'Retry Track';
+      }
+    }
+  }
+
   async function retryJob(jobId, btnEl) {
     if (btnEl) {
       btnEl.disabled = true;
@@ -2220,7 +2972,11 @@
         if (elements.progressBarTrack) {
           elements.progressBarTrack.setAttribute('aria-valuenow', '0');
         }
-        connectSSE(newJob.id);
+        startTrackingJob(newJob.id, {
+          title: newJob.title || 'Retry Download',
+          queuePosition: newJob.queue_position || null,
+          status: newJob.status || 'queued',
+        });
         const prefersReducedMotion =
           window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
         window.scrollTo({ top: 0, behavior: prefersReducedMotion ? 'auto' : 'smooth' });
@@ -2552,6 +3308,7 @@
     initProfileSelection();
     initFormatSelection();
     initBitrateSelection();
+    initVideoOptions();
     initArtworkHandlers();
     initMetadataEditorHandlers();
     initInputHandlers();

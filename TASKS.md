@@ -1,28 +1,36 @@
 # SONORA — TASK TRACKER
 
-> **Status Sync (`2026-12-07`, M45 Release Gate):** Synchronized against local `master` (`f5350aa`, M40) plus uncommitted `M41–M45` implementation and verification work.
+> **Status Sync (`2026-12-07`, Full Official Phase B Completion):** Synchronized against pushed `origin/master` (`dcc4f3b`, M41–M45) plus working-tree completion of all remaining official Phase B milestones (`M21, M22, M23, M25, M26, M29, M30, M31`).
 
-## Batch 06 (`M41–M45`) — Release Gate Worktree Status
+## Remaining Official Phase B Milestones Completed (`M21–M31`)
 
-- [x] **M41 — Real Browser E2E Suite:** Headless Chromium CDP E2E suite (`tests/test_browser_e2e.py`) running against live Uvicorn + mocked local media handlers (`1280x800` & `360x800`), covering layout/touch targets, theme persistence, Escape focus restore, inspect -> edit -> SSE download -> HTTP `200`/`206`, Library CRUD, and XSS protection. (`playwright` package omitted pending owner `.venv` approval.)
-- [x] **M42 — Docker Runtime Hardening:** Pinned `user: "1000:1000"` in `docker-compose.yml` with `read_only: true`, `/tmp` `tmpfs`, `cap_drop: [ALL]`, `no-new-privileges:true`, CPU/mem/PID limits; updated `Dockerfile` (`HOME=/tmp`, `TMPDIR=/tmp`, `XDG_CACHE_HOME=/tmp/.cache`, `chmod 750 /app/data`), `.dockerignore`, `ytdlp_engine` (`cachedir: False`), non-mutating `/readyz`, and CI `docker-smoke` job. (Local Docker daemon unavailable on Windows host.)
-- [x] **M43 — DB, SSE & Streaming Performance:** Added `idx_jobs_session_created`, correlated subquery track counting (`EXPLAIN QUERY PLAN` scan elimination), bounded `SSEBackpressureBuffer` coalescing, and chunk-bounded `Range`/ZIP streaming verification (`tests/test_performance_m43.py`).
-- [x] **M44 — Disk Reservation & Circuit Breakers:** Added atomic in-memory + DB `reserved_bytes` ledger preventing multi-worker TOCTOU disk overcommit, plus `CircuitBreaker` (`CIRCUIT_BREAKER_THRESHOLD=5`, `CIRCUIT_BREAKER_COOLDOWN_SECONDS=60`) returning `503` + `Retry-After` on `/metadata`, `/jobs`, and `/jobs/{id}/retry` (`tests/test_resilience_m44.py`).
-- [x] **M45 — Release Gate & Docs Sync:** Upgraded `.venv` `python-multipart` (`0.0.12` -> `0.0.34`, matching `>=0.0.20`), fixed `Dockerfile` `PYTHONUSERBASE` + `CircuitBreaker.release_probe()` `[P0]` review findings, synchronized docs and `migration/parts.json`, and passed Ruff + full `pytest` + preservation audits.
+- [x] **M21 — Video Containers & Resolution Selection:** Wired `#video-options-panel` (`mp4`/`mkv`/`webm`, dynamic `available_video_heights` cap preventing upscaling), API/retry forwarding, `resolve_format_and_profile()`, and `video/mp4`, `video/x-matroska`, `video/webm` MIME delivery (`tests/test_video_m21.py`).
+- [x] **M22 — FFmpeg Remuxing & Media Safety:** Added `_validate_local_ffmpeg_input()`, explicit `-protocol_whitelist file,pipe` on `convert_audio()` + `job_manager` AAC copy + `probe_media_info_with_ffmpeg()`, and `remux_or_convert_video()` (`-c copy` preference, SAR/DAR preservation, non-upscaling) (`tests/test_ffmpeg_safety_m22.py`).
+- [x] **M23 — User-Owned Media Upload & Conversion:** Added `POST /api/v1/uploads/jobs` (64 KiB streaming, `MAX_UPLOAD_BYTES` `413`, magic-byte & FFmpeg probe `400`, session quota `507`, queue cap `429`), `JobManager.submit_upload_job()`, and frontend upload controls (`tests/test_uploads_m23.py`).
+- [x] **M25 — Per-Track Progress & Live Status:** Pre-registers selected tracks as `pending` in `submit_job()`, atomically updates `tracks` rows across download/convert/tag, aligns SSE/DB fallback `track_index` & `total_tracks`, and renders live `#dl-tracks-progress` rows (`tests/test_per_track_status_m25.py`).
+- [x] **M26 — Playlist Failure Recording & Track Retry:** Eliminated positional `selected_indices[idx - 1]` drift via canonical track matching, persists per-track `error_message`, exposes `POST /api/v1/jobs/{job_id}/tracks/{track_index}/retry`, merges recovered outputs via `merge_track_into_archive()`, and wires Details modal track retry (`tests/test_track_retry_m26.py`).
+- [x] **M29 — Byte, Speed, ETA & Completion Telemetry:** Added `downloaded_bytes`/`total_bytes` across `ProgressEvent`, SQLite schema/migration, SSE/DB fallback, `#dl-bytes`, Completion Card size, Library `Tracks / Size`, and Details modal (`tests/test_telemetry_m29.py`).
+- [x] **M30 — Queue Position & Admission Limits:** Enforces `MAX_QUEUED_JOBS` global cap and `MAX_ACTIVE_JOBS_PER_SESSION` fairness cap (`429 QUEUE_FULL`) plus deterministic FIFO `queue_position` across `POST`/`GET`/SSE/cancellation/shutdown and UI (`tests/test_queue_limits_m30.py`).
+- [x] **M31 — Multi-Job Download Manager UI:** Added `#active-jobs-tray` and `#queue-another-btn` backed by per-job `activeJobs` `EventSource`/polling streams, independent View/Cancel/Download/Dismiss actions, clean terminal SSE teardown (`data-sse-active="false"`), and `360x800` responsive check (`tests/test_multi_job_ui_m31.py`).
 
-## Honest Tracked Gaps & Check Classification (`verified` / `CI-only` / `unverified`)
+## Batch 06 (`M41–M45`) — Committed & Pushed (`dcc4f3b`)
 
-- [ ] **Check Classification:** Live Docker boot (`docker-smoke`) is **CI-only** (Dockerfile/Compose/entrypoint static checks are **verified** locally); `playwright`, `pip-audit`, and `bandit` are **unverified** locally (Chrome CDP E2E, Ruff `S` security rules, and `pip check` are **verified**).
-- [ ] **Remaining Unwired Phase B Features (`M21`–`M31` partial scope):**
-  - `M21`: End-to-end UI/API wiring for `#video-options-panel` (`video_container`/`video_resolution`).
-  - `M22`: Explicit `-protocol_whitelist` on direct FFmpeg CLI calls in `audio_tagger.convert_audio()` and `job_manager` AAC copy (`ytdlp_engine` postprocessor args already enforce it).
-  - `M23`: `POST /api/v1/uploads/jobs` & frontend upload handler (`python-multipart 0.0.34` now installed; endpoint implementation deferred).
-  - `M25`/`M26`/`M29`/`M30`/`M31`: Per-track live status updates, `/tracks/{idx}/retry`, `queue_position` / `MAX_QUEUED_JOBS` / `MAX_ACTIVE_JOBS_PER_SESSION` scheduler wiring, and multi-job active queue tray.
+- [x] **M41 — Real Browser E2E Suite:** Headless Chromium CDP E2E suite (`tests/test_browser_e2e.py`). (`playwright` not installed / unverified; Chrome CDP verified.)
+- [x] **M42 — Docker Runtime Hardening:** Hardened `docker-compose.yml`, `Dockerfile`, `.dockerignore`, `ytdlp_engine`, non-mutating `/readyz`, and CI `docker-smoke` job. (Live Docker daemon unavailable on Windows host — `CI-only`.)
+- [x] **M43 — DB, SSE & Streaming Performance:** Added `idx_jobs_session_created`, correlated subquery track counting, bounded `SSEBackpressureBuffer`, and chunk-bounded `Range`/ZIP streaming (`tests/test_performance_m43.py`).
+- [x] **M44 — Disk Reservation & Circuit Breakers:** Added atomic `reserved_bytes` ledger + `CircuitBreaker` (`tests/test_resilience_m44.py`).
+- [x] **M45 — Release Gate & Docs Sync:** Upgraded `.venv` `python-multipart` (`0.0.34`), synchronized release docs & gates.
+
+## Environment & Tool Classification (`verified` / `CI-only` / `unverified`)
+
+- **Verified Locally:** Full offline `pytest` suite (including real FFmpeg conversions/remux & Chrome CDP E2E), `ruff check app/ tests/ migration/`, `pip check`, and `tests/test_preservation.py`.
+- **CI-only:** Live Linux `docker-smoke` boot test (`.github/workflows/ci.yml`).
+- **Unverified Locally:** `playwright`, `pip-audit`, and `bandit` (not installed in `.venv`).
 
 ## Verified Phase & Milestone History
 
-- [x] **Phase A & Nuclear Audit Repairs (`SEC-01`–`LOG-01`) + Batch A Core Hardening:** Committed across `9913a28`..`f5350aa` (`master`).
-- [x] **Phase B (`M16–M20`, `M24`, `M27`, `M28`, `M32–M40`):** Implemented and verified locally at `f5350aa` (M40 commit).
+- [x] **Phase A & Nuclear Audit Repairs (`SEC-01`–`LOG-01`) + Batch A Core Hardening:** Committed across `9913a28`..`f5350aa` (`master`); `M02–M15` label granularity remains `UNVERIFIED` per `ROADMAP.md` §2.1.
+- [x] **Phase B Complete (`M16–M45`):** `M16–M20, M24, M27, M28, M32–M45` committed (`f5350aa`, `dcc4f3b`); `M21, M22, M23, M25, M26, M29, M30, M31` implemented & verified in working tree.
 - [x] **Preserved Legacy Files (`app.py`, `music_fixer.py`, `templates/index.html`, `ffmpeg.exe`, `test_probe.txt`):** Byte-identical (`tests/test_preservation.py`).
 
 ---

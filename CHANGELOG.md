@@ -2,6 +2,24 @@
 
 All notable changes to the SONORA platform are documented in this file.
 
+## [4.14.0-m21-m31] - 2026-12-07
+
+### Remaining Official Phase B Milestones Complete (`M21, M22, M23, M25, M26, M29, M30, M31`)
+- **M21 — Video Containers & Resolution Selection (`app/services/job_manager.py`, `app/api/v1/endpoints.py`, `app/static/js/app.js`, `tests/test_video_m21.py`):**
+  - Wired `#video-options-panel` (`mp4`, `mkv`, `webm` containers and resolution cap selector populated dynamically from `available_video_heights`), forwarded `video_container`/`video_resolution`/`available_heights` through `POST /api/v1/jobs`, `POST /api/v1/jobs/{id}/retry`, and `resolve_format_and_profile()`, and served `video/mp4`, `video/x-matroska`, and `video/webm` MIME types without colliding with `audio/opus`.
+- **M22 — FFmpeg Remuxing & Media Safety (`app/engine/audio_tagger.py`, `app/services/job_manager.py`, `tests/test_ffmpeg_safety_m22.py`):**
+  - Added `_validate_local_ffmpeg_input()`, `-nostdin -protocol_whitelist file,pipe` on `convert_audio()`, `probe_media_info_with_ffmpeg()`, `remux_or_convert_video()`, and `JobManager` AAC copy, enforcing `-c copy` when compatible, SAR/DAR preservation, and strict anti-upscaling checks.
+- **M23 — User-Owned Media Upload & Conversion (`app/api/v1/endpoints.py`, `app/services/job_manager.py`, `app/static/js/app.js`, `tests/test_uploads_m23.py`):**
+  - Added `POST /api/v1/uploads/jobs` streaming `64 KiB` chunks into `data/temp/{job_id}/`, enforcing `MAX_UPLOAD_BYTES` (`413`), magic-byte + FFmpeg probe verification (`400`), session storage quota (`507`), queue limits (`429`), and frontend upload submission.
+- **M25 & M26 — Per-Track Progress, Failure Recording & Track Retry (`app/services/job_manager.py`, `app/engine/archive_packager.py`, `app/api/v1/endpoints.py`, `app/static/js/app.js`, `tests/test_per_track_status_m25.py`, `tests/test_track_retry_m26.py`):**
+  - Pre-registers selected tracks as `pending`, tracks live `downloading`/`converting`/`tagging`/`completed`/`failed` rows in SQLite & `#dl-tracks-progress`, fixed positional `selected_indices[idx - 1]` track matching, added `POST /api/v1/jobs/{job_id}/tracks/{track_index}/retry`, and implemented `merge_track_into_archive()` + modal retry controls.
+- **M29 — Byte, Speed, ETA & Completion Telemetry (`app/engine/ytdlp_engine.py`, `app/db/repository.py`, `app/services/job_manager.py`, `app/api/v1/endpoints.py`, `app/static/index.html`, `app/static/js/app.js`, `tests/test_telemetry_m29.py`):**
+  - Added `downloaded_bytes`/`total_bytes` across `ProgressEvent`, SQLite schema/migration, SSE/DB fallback, `#dl-bytes`, Completion Card metadata, and Library table/modal size display (gracefully handling unknown-total streams).
+- **M30 — Queue Position & Admission Limits (`app/db/repository.py`, `app/engine/ytdlp_engine.py`, `app/services/job_manager.py`, `app/api/v1/endpoints.py`, `app/static/js/app.js`, `tests/test_queue_limits_m30.py`):**
+  - Enforced `MAX_QUEUED_JOBS` global cap and `MAX_ACTIVE_JOBS_PER_SESSION` fairness cap (`HTTP 429 QUEUE_FULL`) with deterministic FIFO `queue_position` reporting across submission, listing, status, SSE events, cancellation, and shutdown.
+- **M31 — Multi-Job Download Manager UI (`app/static/index.html`, `app/static/css/styles.css`, `app/static/js/app.js`, `tests/test_multi_job_ui_m31.py`):**
+  - Added `#active-jobs-tray` and `#queue-another-btn` backed by an independent per-job `activeJobs` `EventSource`/polling tracker supporting concurrent updates, isolated cancellation, direct download links, clean terminal SSE teardown, and `360x800` responsiveness.
+
 ## [4.13.0-m41-m45] - 2026-12-07
 
 ### Batch 06 Completion (M41–M45): Browser E2E, Container Hardening, Scale, Resilience & Release Gate

@@ -406,6 +406,10 @@ class ProgressEvent:
     current_track: str
     track_index: int | None = None
     total_tracks: int | None = None
+    downloaded_bytes: int | None = None
+    total_bytes: int | None = None
+    file_size: int | None = None
+    queue_position: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serializes the progress event to a dictionary for SSE transmission."""
@@ -418,6 +422,10 @@ class ProgressEvent:
             "current_track": self.current_track,
             "track_index": self.track_index,
             "total_tracks": self.total_tracks,
+            "downloaded_bytes": self.downloaded_bytes,
+            "total_bytes": self.total_bytes,
+            "file_size": self.file_size,
+            "queue_position": self.queue_position,
         }
 
 
@@ -475,7 +483,13 @@ def build_ydl_options(
                 )
 
             if progress_callback:
-                track_total = raw_total or d.get("total_bytes_estimate") or 1
+                raw_estimate = d.get("total_bytes_estimate")
+                reported_total: int | None = None
+                if isinstance(raw_total, int | float) and raw_total > 0:
+                    reported_total = int(raw_total)
+                elif isinstance(raw_estimate, int | float) and raw_estimate > 0:
+                    reported_total = int(raw_estimate)
+                track_total = reported_total or 1
                 track_percent = min(100.0, (track_downloaded / track_total) * 100.0)
 
                 info_dict = d.get("info_dict", {}) or {}
@@ -503,6 +517,8 @@ def build_ydl_options(
                     current_track=track_title,
                     track_index=playlist_index if is_playlist else None,
                     total_tracks=n_entries if is_playlist else None,
+                    downloaded_bytes=track_downloaded,
+                    total_bytes=reported_total,
                 )
                 progress_callback(event)
 

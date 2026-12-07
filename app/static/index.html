@@ -377,13 +377,19 @@
                   <div class="progress-metrics">
                     <span id="progress-percent" class="metric-percent" aria-live="polite">0%</span>
                     <div class="metrics-right">
+                      <span id="dl-bytes" class="metric">0 B</span>
                       <span id="dl-speed" class="metric">0.0 MB/s</span>
                       <span id="dl-eta" class="metric">ETA: --s</span>
                     </div>
                   </div>
                 </div>
 
-                <button type="button" id="cancel-download-btn" class="btn btn-danger-outline">Cancel Download</button>
+                <div id="dl-tracks-progress" class="dl-tracks-progress" style="display: none;" aria-live="polite"></div>
+
+                <div class="action-buttons">
+                  <button type="button" id="queue-another-btn" class="btn btn-secondary">Queue Another</button>
+                  <button type="button" id="cancel-download-btn" class="btn btn-danger-outline">Cancel Download</button>
+                </div>
               </div>
             </div>
 
@@ -428,6 +434,22 @@
               </div>
             </div>
 
+          </div>
+        </div>
+      </div>
+
+      <!-- Multi-Job Active Queue / Downloads Tray (M31) -->
+      <div class="container">
+        <div id="active-jobs-tray" class="active-jobs-tray" style="display: none;" aria-live="polite">
+          <div class="active-jobs-header">
+            <div class="active-jobs-title-group">
+              <h3 class="active-jobs-heading">Active Queue &amp; Downloads</h3>
+              <span id="active-jobs-count" class="badge">0</span>
+            </div>
+            <button type="button" id="tray-clear-done-btn" class="btn btn-secondary btn-sm">Clear Finished</button>
+          </div>
+          <div id="active-jobs-list" class="active-jobs-list">
+            <!-- Dynamically populated active/queued job cards -->
           </div>
         </div>
       </div>

@@ -28,8 +28,11 @@ from app.core.constants import (
     AudioFormat,
     DownloadProfile,
     JobStatus,
+    TrackStatus,
+    VideoContainer,
     classify_media_type,
     parse_and_validate_audio_target,
+    parse_and_validate_video_target,
 )
 from app.core.logging import redact_secrets
 from app.core.security import (
@@ -43,19 +46,27 @@ from app.db.repository import (
     TERMINAL_JOB_STATUSES,
     add_track_to_job,
     count_active_jobs_for_session,
+    count_queued_jobs,
     create_job,
     delete_job_record,
     delete_terminal_jobs_by_ids,
     get_active_job_ids,
     get_job,
+    get_job_queue_position,
+    get_queued_job_positions,
+    get_tracks_for_job,
     list_active_disk_reservations,
     list_session_storage_jobs,
     list_terminal_jobs_for_session,
     update_job_status,
     update_track_status,
 )
-from app.engine.archive_packager import create_playlist_zip
-from app.engine.audio_tagger import convert_audio, tag_audio_file
+from app.engine.archive_packager import create_playlist_zip, merge_track_into_archive
+from app.engine.audio_tagger import (
+    convert_audio,
+    remux_or_convert_video,
+    tag_audio_file,
+)
 from app.engine.ffmpeg_locator import get_ffmpeg_path
 from app.engine.janitor import (
     check_disk_space,
@@ -142,6 +153,10 @@ class PlaylistQuotaExceededException(Exception):
 
 class RateLimitExceededException(Exception):
     """Raised when a client identity breaches submission rate limits."""
+
+
+class QueueFullException(Exception):
+    """Raised when global queued jobs or per-session active jobs limit is reached (M30)."""
 
 
 class InvalidFormatException(ValueError):
@@ -556,6 +571,8 @@ class JobManager:
         )
         self._active_jobs: dict[str, JobContext] = {}
         self._registry_lock = threading.Lock()
+        self._queued_order: list[str] = []
+        self._queue_lock = threading.Lock()
         self._active_estimated_bytes: dict[str, int] = {}
         self._quota_lock = threading.RLock()
         self.rate_limiter = RateLimiter(
@@ -689,6 +706,9 @@ class JobManager:
         target_format: AudioFormat | str | None = None,
         quality: str | None = None,
         profile: DownloadProfile | str | None = None,
+        video_container: VideoContainer | str | None = None,
+        video_resolution: int | str | None = None,
+        available_heights: list[int] | None = None,
     ) -> tuple[str, str, str]:
         """Resolves validated (profile, format, quality) strings for execution and DB."""
         fmt_raw: str | None = None
@@ -720,6 +740,59 @@ class JobManager:
                     raise InvalidFormatException(
                         f"Unsupported profile '{profile}'. Must be one of: {valid_profiles}."
                     ) from exc
+
+        video_containers = {c.value for c in VideoContainer}
+        v_cont_raw: str | None = None
+        if isinstance(video_container, VideoContainer):
+            v_cont_raw = video_container.value
+        elif isinstance(video_container, str) and video_container.strip():
+            v_cont_raw = video_container.strip().lower()
+        elif video_container is not None:
+            raise InvalidFormatException(f"Unsupported video container: {video_container!r}")
+
+        v_res_raw: str | None = None
+        if video_resolution is not None and str(video_resolution).strip():
+            v_res_raw = str(video_resolution).strip()
+
+        is_video_request = (
+            prof_enum == DownloadProfile.RAW_VIDEO
+            or v_cont_raw is not None
+            or v_res_raw is not None
+            or (fmt_raw in video_containers)
+        )
+
+        if is_video_request:
+            if prof_enum in (DownloadProfile.AUDIOPHILE, DownloadProfile.SPACE_SAVER):
+                raise InvalidFormatException(
+                    f"Video options are incompatible with profile '{prof_enum.value}'."
+                )
+            if fmt_raw is not None and fmt_raw not in video_containers:
+                if prof_enum == DownloadProfile.RAW_VIDEO:
+                    raise InvalidFormatException(
+                        f"Format '{fmt_raw}' is incompatible with profile 'raw_video'."
+                    )
+                raise InvalidFormatException(
+                    f"Video resolution/container requires a video container, got '{fmt_raw}'."
+                )
+            chosen_cont = v_cont_raw or fmt_raw or VideoContainer.MP4.value
+            no_height_tokens = ("best", "auto", "native", "lossless", "320")
+            chosen_res = (
+                v_res_raw
+                if v_res_raw is not None
+                else (
+                    None
+                    if qual_raw is None or qual_raw.lower() in no_height_tokens
+                    else qual_raw
+                )
+            )
+            try:
+                cont_norm, parsed_height = parse_and_validate_video_target(
+                    chosen_cont, chosen_res, available_heights=available_heights
+                )
+            except ValueError as exc:
+                raise InvalidFormatException(redact_secrets(str(exc))) from exc
+            resolved_qual = f"{parsed_height}p" if parsed_height is not None else "best"
+            return DownloadProfile.RAW_VIDEO.value, cont_norm, resolved_qual
 
         # Validate explicit format/quality up front or defer to preset profile semantics
         is_non_standard_explicit = fmt_raw is not None and (
@@ -973,6 +1046,10 @@ class JobManager:
         album: str | None = None,
         duration_seconds: int | None = None,
         estimated_bytes: int | None = None,
+        video_container: VideoContainer | str | None = None,
+        video_resolution: int | str | None = None,
+        available_heights: list[int] | None = None,
+        tracks: list[dict[str, Any]] | None = None,
     ) -> str:
         """Submits a new download job for execution.
 
@@ -994,11 +1071,20 @@ class JobManager:
             if normalized_estimate < 0:
                 raise ValueError("estimated_bytes cannot be negative.")
 
-        # Validate format/profile pairing before rate limit & external DNS checks (M20)
+        # Validate format/profile pairing before rate limit & external DNS checks (M20/M21)
         resolved_profile_str, format_str, quality_str = self.resolve_format_and_profile(
             target_format=target_format,
             quality=quality,
             profile=profile,
+            video_container=video_container,
+            video_resolution=video_resolution,
+            available_heights=available_heights,
+        )
+        effective_video_container: str | None = (
+            format_str if resolved_profile_str == DownloadProfile.RAW_VIDEO.value else None
+        )
+        effective_video_resolution: int | str | None = (
+            quality_str if resolved_profile_str == DownloadProfile.RAW_VIDEO.value else None
         )
 
         # Quota enforcement
@@ -1066,6 +1152,7 @@ class JobManager:
                 )
 
                 with get_db_write() as conn:
+                    self._enforce_queue_admission_locked(conn, session_id)
                     create_job(
                         conn=conn,
                         job_id=job_id,
@@ -1083,6 +1170,44 @@ class JobManager:
                         media_type=initial_media_type,
                         reserved_bytes=normalized_estimate or 0,
                     )
+                    track_meta_by_idx: dict[int, dict[str, Any]] = {}
+                    if tracks:
+                        for t_item in tracks:
+                            if isinstance(t_item, dict) and t_item.get("index") is not None:
+                                try:
+                                    track_meta_by_idx[int(t_item["index"])] = t_item
+                                except (TypeError, ValueError):
+                                    continue
+
+                    if is_playlist:
+                        prereg_indices = (
+                            list(selected_indices)
+                            if selected_indices
+                            else sorted(track_meta_by_idx.keys())
+                        )
+                    else:
+                        prereg_indices = [1]
+
+                    for t_idx in prereg_indices:
+                        t_meta = track_meta_by_idx.get(t_idx, {})
+                        raw_t_title = (
+                            t_meta.get("title")
+                            if isinstance(t_meta.get("title"), str) and t_meta.get("title")
+                            else (initial_title if not is_playlist else f"Track {t_idx}")
+                        )
+                        t_title = strip_control_characters(str(raw_t_title)) or f"Track {t_idx}"
+                        t_dur = _parse_non_negative_int(
+                            t_meta.get("duration_seconds")
+                            if t_meta.get("duration_seconds") is not None
+                            else (initial_duration if not is_playlist else 0)
+                        ) or 0
+                        add_track_to_job(
+                            conn=conn,
+                            job_id=job_id,
+                            track_index=t_idx,
+                            track_title=t_title,
+                            duration=t_dur,
+                        )
                 if normalized_estimate and normalized_estimate > 0:
                     self._active_estimated_bytes[job_id] = normalized_estimate
         except Exception:
@@ -1104,14 +1229,22 @@ class JobManager:
                     )
 
             track_art_paths: dict[int, Path] = {}
+            normalized_track_overrides: dict[int, MetadataOverride] | None = None
             if track_overrides:
-                for t_idx, t_ov in track_overrides.items():
+                normalized_track_overrides = {}
+                for t_idx, raw_t_ov in track_overrides.items():
+                    t_ov = (
+                        MetadataOverride(**raw_t_ov)
+                        if isinstance(raw_t_ov, dict)
+                        else raw_t_ov
+                    )
+                    normalized_track_overrides[int(t_idx)] = t_ov
                     if t_ov.artwork:
                         try:
                             t_path = save_artwork_to_isolated_temp(
                                 t_ov.artwork, temp_dir, f"custom_artwork_track_{t_idx}"
                             )
-                            track_art_paths[t_idx] = t_path
+                            track_art_paths[int(t_idx)] = t_path
                         except Exception as e:
                             logger.warning(
                                 "Failed to save custom artwork for track %d in job '%s': %s",
@@ -1119,11 +1252,13 @@ class JobManager:
                                 job_id,
                                 e,
                             )
+            track_overrides = normalized_track_overrides
 
             # Step 4: Register Context & Dispatch Worker
             context = JobContext(job_id, request_id=request_id)
             with self._registry_lock:
                 self._active_jobs[job_id] = context
+            self._enqueue_job_order(job_id)
 
             future = self._executor.submit(
                 self._run_job_with_retries,
@@ -1146,10 +1281,14 @@ class JobManager:
                 session_id=session_id,
                 cb_probe_claimed=claimed_probe,
                 cb_admitted=True,
+                video_container=effective_video_container,
+                video_resolution=effective_video_resolution,
+                available_heights=available_heights,
             )
             context.future = future
         except Exception:
             self.circuit_breaker.release_probe(claimed_probe)
+            self._dequeue_job_order(job_id, emit_updates=False)
             with self._quota_lock:
                 self._active_estimated_bytes.pop(job_id, None)
             with self._registry_lock:
@@ -1175,8 +1314,301 @@ class JobManager:
         )
         return job_id
 
+    def submit_upload_job(
+        self,
+        job_id: str,
+        source_path: Path,
+        original_filename: str,
+        uploaded_bytes: int,
+        target_format: AudioFormat | str | None = None,
+        quality: str | None = None,
+        profile: DownloadProfile | str | None = None,
+        video_container: VideoContainer | str | None = None,
+        video_resolution: int | str | None = None,
+        source_height: int | None = None,
+        title: str | None = None,
+        artist: str | None = None,
+        album: str | None = None,
+        year: int | None = None,
+        session_id: str | None = None,
+        request_id: str | None = None,
+    ) -> str:
+        """Enqueues a verified user-owned uploaded media conversion/remux job (M23)."""
+        avail = [source_height] if source_height is not None and source_height > 0 else None
+        resolved_profile_str, format_str, quality_str = self.resolve_format_and_profile(
+            target_format=target_format,
+            quality=quality,
+            profile=profile,
+            video_container=video_container,
+            video_resolution=video_resolution,
+            available_heights=avail,
+        )
+        claimed_probe = self.circuit_breaker.before_call()
+        expires_at = datetime.now(UTC) + timedelta(minutes=settings.JOB_TTL_MINUTES)
+
+        clean_name = sanitize_filename(Path(original_filename).stem) or "Uploaded Media"
+        final_title = strip_control_characters(title) or clean_name
+        final_artist = strip_control_characters(artist) or "Uploaded Media"
+        final_album = strip_control_characters(album)
+        need_bytes = max(0, int(uploaded_bytes))
+        initial_media_type = classify_media_type(
+            target_format=format_str,
+            profile=resolved_profile_str,
+            is_playlist=False,
+        )
+
+        try:
+            with self._quota_lock:
+                self._enforce_global_disk_reservation_locked(need_bytes=need_bytes)
+                self.enforce_session_storage_quota(
+                    session_id=session_id,
+                    estimated_bytes=need_bytes,
+                )
+                with get_db_write() as conn:
+                    self._enforce_queue_admission_locked(conn, session_id)
+                    create_job(
+                        conn=conn,
+                        job_id=job_id,
+                        url=f"upload://{sanitize_filename(Path(original_filename).name)}",
+                        target_format=format_str,
+                        quality=quality_str,
+                        profile=resolved_profile_str,
+                        is_playlist=False,
+                        title=final_title,
+                        expires_at=expires_at,
+                        session_id=session_id,
+                        artist=final_artist,
+                        album=final_album,
+                        media_type=initial_media_type,
+                        reserved_bytes=need_bytes,
+                    )
+                if need_bytes > 0:
+                    self._active_estimated_bytes[job_id] = need_bytes
+        except Exception:
+            self.circuit_breaker.release_probe(claimed_probe)
+            raise
+
+        try:
+            context = JobContext(job_id, request_id=request_id)
+            with self._registry_lock:
+                self._active_jobs[job_id] = context
+            self._enqueue_job_order(job_id)
+            future = self._executor.submit(
+                self._run_upload_job,
+                job_id=job_id,
+                source_path=source_path,
+                target_format=format_str,
+                quality=quality_str,
+                profile=resolved_profile_str,
+                source_height=source_height,
+                title=final_title,
+                artist=final_artist,
+                album=final_album,
+                year=year,
+                session_id=session_id,
+                context=context,
+                cb_probe_claimed=claimed_probe,
+            )
+            context.future = future
+        except Exception:
+            self.circuit_breaker.release_probe(claimed_probe)
+            self._dequeue_job_order(job_id, emit_updates=False)
+            with self._quota_lock:
+                self._active_estimated_bytes.pop(job_id, None)
+            with self._registry_lock:
+                self._active_jobs.pop(job_id, None)
+            try:
+                with get_db_write() as conn:
+                    update_job_status(
+                        conn,
+                        job_id=job_id,
+                        status=JobStatus.FAILED.value,
+                        error_message="Upload job submission failed prior to execution.",
+                    )
+            except Exception as rollback_err:
+                logger.debug("Upload rollback error '%s': %s", job_id, rollback_err)
+            raise
+
+        return job_id
+
+    def _run_upload_job(
+        self,
+        job_id: str,
+        source_path: Path,
+        target_format: str,
+        quality: str,
+        profile: str,
+        source_height: int | None,
+        title: str,
+        artist: str,
+        album: str | None,
+        year: int | None,
+        session_id: str | None,
+        context: JobContext,
+        cb_probe_claimed: bool = False,
+    ) -> None:
+        """Executes conversion/remuxing + tagging for a verified uploaded media file."""
+        temp_dir = get_job_temp_dir(job_id)
+        completed_dir = get_job_completed_dir(job_id)
+        cb_outcome_recorded = False
+        token = None
+        if context.request_id:
+            from app.core.logging import reset_request_id, set_request_id
+
+            token = set_request_id(context.request_id)
+
+        try:
+            self._dequeue_job_order(job_id)
+            if context.cancel_event.is_set():
+                self._record_final_state(job_id, JobStatus.CANCELLED, "Job was cancelled by user.")
+                return
+
+            with get_db_write() as conn:
+                update_job_status(
+                    conn, job_id=job_id, status=JobStatus.CONVERTING.value, progress=25
+                )
+            context.emit(
+                ProgressEvent(
+                    job_id=job_id,
+                    stage="converting",
+                    percent=25.0,
+                    speed_bytes=0.0,
+                    eta_seconds=0,
+                    current_track=title,
+                )
+            )
+
+            is_video = target_format in {c.value for c in VideoContainer}
+            if is_video:
+                out_ext = f".{target_format}"
+                temp_out = temp_dir / f"converted_upload{out_ext}"
+                max_h = None if quality in ("best", "lossless", "auto") else quality
+                remux_or_convert_video(
+                    input_file=source_path,
+                    output_file=temp_out,
+                    target_container=target_format,
+                    max_height=max_h,
+                    source_height=source_height,
+                )
+            else:
+                base_codec, _, _ = parse_and_validate_audio_target(target_format, quality)
+                temp_out = temp_dir / f"converted_upload.{base_codec}"
+                convert_audio(
+                    input_file=source_path,
+                    output_file=temp_out,
+                    target_format=target_format,
+                    quality_kbps=quality,
+                )
+
+            if context.cancel_event.is_set():
+                raise DownloadCancelledException("Cancelled after conversion.")
+
+            with get_db_write() as conn:
+                update_job_status(conn, job_id=job_id, status=JobStatus.TAGGING.value, progress=85)
+            context.emit(
+                ProgressEvent(
+                    job_id=job_id,
+                    stage="tagging",
+                    percent=85.0,
+                    speed_bytes=0.0,
+                    eta_seconds=0,
+                    current_track=title,
+                )
+            )
+
+            safe_dest_name = format_track_filename(title=title, extension=temp_out.suffix)
+            dest_file = safe_path_join(completed_dir, safe_dest_name)
+            shutil.move(temp_out, dest_file)
+            tag_audio_file(
+                file_path=dest_file,
+                title=title,
+                artist=artist,
+                album=album or title,
+                year=year,
+            )
+
+            total_size = dest_file.stat().st_size
+            cleanup_job_temp_dir(job_id)
+            final_media_type = classify_media_type(
+                target_format=target_format,
+                profile=profile,
+                is_playlist=False,
+                file_path=str(dest_file),
+            )
+
+            with self._quota_lock:
+                try:
+                    self._enforce_global_disk_reservation_locked(
+                        need_bytes=0, exclude_job_id=job_id
+                    )
+                    if session_id:
+                        self.enforce_session_storage_quota(
+                            session_id=session_id,
+                            estimated_bytes=total_size,
+                            exclude_job_id=job_id,
+                            include_active_disk=False,
+                        )
+                except StorageLimitExceededException:
+                    self._active_estimated_bytes.pop(job_id, None)
+                    cleanup_job_completed_dir(job_id)
+                    raise
+
+                with get_db_write() as conn:
+                    update_job_status(
+                        conn=conn,
+                        job_id=job_id,
+                        status=JobStatus.COMPLETED.value,
+                        progress=100,
+                        speed=0.0,
+                        eta=0,
+                        file_path=str(dest_file),
+                        file_size=total_size,
+                        downloaded_bytes=total_size,
+                        total_bytes=total_size,
+                        title=title,
+                        artist=artist,
+                        album=album or title,
+                        media_type=final_media_type,
+                    )
+                self._active_estimated_bytes.pop(job_id, None)
+
+            context.emit(
+                ProgressEvent(
+                    job_id=job_id,
+                    stage="completed",
+                    percent=100.0,
+                    speed_bytes=0.0,
+                    eta_seconds=0,
+                    current_track=title,
+                    downloaded_bytes=total_size,
+                    total_bytes=total_size,
+                    file_size=total_size,
+                )
+            )
+            self.circuit_breaker.record_success()
+            cb_outcome_recorded = True
+            with self._registry_lock:
+                self._active_jobs.pop(job_id, None)
+        except DownloadCancelledException:
+            self._record_final_state(job_id, JobStatus.CANCELLED, "Job was cancelled by user.")
+        except Exception as exc:
+            if not is_disk_full_error(exc):
+                self.circuit_breaker.record_failure()
+                cb_outcome_recorded = True
+            raw_err = redact_secrets(str(exc))
+            clean_err = re.sub(r"[A-Za-z]:\\[^\s]+", "[path]", raw_err)
+            self._record_final_state(
+                job_id, JobStatus.FAILED, f"Upload conversion failed: {clean_err}"
+            )
+        finally:
+            if not cb_outcome_recorded:
+                self.circuit_breaker.release_probe(cb_probe_claimed)
+            if token is not None:
+                reset_request_id(token)
+
     def cancel_job(self, job_id: str) -> bool:
         """Cooperatively signals an active job to cancel and updates its state."""
+        self._dequeue_job_order(job_id)
         with self._registry_lock:
             context = self._active_jobs.get(job_id)
 
@@ -1248,6 +1680,99 @@ class JobManager:
         if context:
             context.remove_listener(callback)
 
+    def _enforce_queue_admission_locked(
+        self, conn: sqlite3.Connection, session_id: str | None
+    ) -> None:
+        """Enforces MAX_QUEUED_JOBS globally and MAX_ACTIVE_JOBS_PER_SESSION per session."""
+        max_queued = max(0, int(settings.MAX_QUEUED_JOBS))
+        if max_queued > 0 and count_queued_jobs(conn) >= max_queued:
+            raise QueueFullException(
+                f"Download queue is full ({max_queued} queued jobs maximum). "
+                "Please wait for queued jobs to start before submitting more."
+            )
+        clean_session = session_id.strip() if isinstance(session_id, str) else ""
+        max_session_active = max(0, int(settings.MAX_ACTIVE_JOBS_PER_SESSION))
+        if clean_session and max_session_active > 0:
+            active_for_session = count_active_jobs_for_session(conn, clean_session)
+            if active_for_session >= max_session_active:
+                raise QueueFullException(
+                    f"Maximum active jobs per session ({max_session_active}) reached. "
+                    "Please wait for an active download to finish."
+                )
+
+    def preflight_queue_admission(self, session_id: str | None) -> None:
+        """Fast preflight queue capacity check before buffering large uploads."""
+        with get_db_read() as conn:
+            self._enforce_queue_admission_locked(conn, session_id)
+
+    def _enqueue_job_order(self, job_id: str) -> int:
+        """Appends a newly queued job to deterministic FIFO queue tracking."""
+        with self._queue_lock:
+            if job_id not in self._queued_order:
+                self._queued_order.append(job_id)
+            return self._queued_order.index(job_id) + 1
+
+    def _dequeue_job_order(self, job_id: str, *, emit_updates: bool = True) -> None:
+        """Removes job_id from FIFO queue tracking and emits updated positions."""
+        repositioned: list[tuple[str, int]] = []
+        with self._queue_lock:
+            if job_id not in self._queued_order:
+                return
+            self._queued_order.remove(job_id)
+            if emit_updates and self._queued_order:
+                repositioned = [
+                    (queued_id, idx) for idx, queued_id in enumerate(self._queued_order, start=1)
+                ]
+
+        if not emit_updates or not repositioned:
+            return
+
+        contexts_to_notify: list[tuple[JobContext, int]] = []
+        with self._registry_lock:
+            for queued_id, pos in repositioned:
+                ctx = self._active_jobs.get(queued_id)
+                if ctx is not None and ctx.listeners:
+                    contexts_to_notify.append((ctx, pos))
+
+        for ctx, pos in contexts_to_notify:
+            prev = ctx.last_event
+            if prev is not None and prev.stage != JobStatus.QUEUED.value:
+                continue
+            ctx.emit(
+                ProgressEvent(
+                    job_id=ctx.job_id,
+                    stage=JobStatus.QUEUED.value,
+                    percent=0.0,
+                    speed_bytes=0.0,
+                    eta_seconds=0,
+                    current_track=prev.current_track if prev else "Queued",
+                    queue_position=pos,
+                )
+            )
+
+    def get_queue_position(self, job_id: str) -> int | None:
+        """Returns live 1-based FIFO queue position for job_id if waiting in queue."""
+        with self._queue_lock:
+            try:
+                return self._queued_order.index(job_id) + 1
+            except ValueError:
+                pass
+        with get_db_read() as conn:
+            job = get_job(conn, job_id)
+            if not job or job.get("status") != JobStatus.QUEUED.value:
+                return None
+            return get_job_queue_position(conn, job_id)
+
+    def get_queue_position_map(self, conn: sqlite3.Connection | None = None) -> dict[str, int]:
+        """Returns 1-based FIFO queue positions for queued jobs, with DB fallback."""
+        with self._queue_lock:
+            in_mem = {jid: idx for idx, jid in enumerate(self._queued_order, start=1)}
+        if conn is not None:
+            db_map = get_queued_job_positions(conn)
+            for jid, pos in db_map.items():
+                in_mem.setdefault(jid, pos)
+        return in_mem
+
     def get_active_context(self, job_id: str) -> JobContext | None:
         """Retrieves active JobContext for a given job ID if registered."""
         with self._registry_lock:
@@ -1284,6 +1809,9 @@ class JobManager:
         session_id: str | None = None,
         cb_probe_claimed: bool = False,
         cb_admitted: bool = False,
+        video_container: VideoContainer | str | None = None,
+        video_resolution: int | str | None = None,
+        available_heights: list[int] | None = None,
     ) -> None:
         """Worker wrapper implementing bounded retries with exponential backoff."""
         max_retries = 3
@@ -1298,6 +1826,7 @@ class JobManager:
             token = set_request_id(context.request_id)
 
         try:
+            self._dequeue_job_order(job_id)
             for attempt in range(1, max_retries + 1):
                 if context.cancel_event.is_set():
                     logger.info("Job '%s' cancelled prior to attempt %d.", job_id, attempt)
@@ -1305,6 +1834,12 @@ class JobManager:
                         job_id, JobStatus.CANCELLED, "Job was cancelled by user."
                     )
                     return
+
+                if attempt == 1:
+                    with get_db_write() as conn:
+                        update_job_status(
+                            conn, job_id=job_id, status=JobStatus.FETCHING_METADATA.value
+                        )
 
                 if not (attempt == 1 and cb_admitted) and not probe_held:
                     try:
@@ -1337,6 +1872,9 @@ class JobManager:
                         initial_album=initial_album,
                         initial_duration=initial_duration,
                         session_id=session_id,
+                        video_container=video_container,
+                        video_resolution=video_resolution,
+                        available_heights=available_heights,
                     )
                     # Succeeded
                     self.circuit_breaker.record_success()
@@ -1449,6 +1987,9 @@ class JobManager:
         initial_album: str | None = None,
         initial_duration: int | None = None,
         session_id: str | None = None,
+        video_container: VideoContainer | str | None = None,
+        video_resolution: int | str | None = None,
+        available_heights: list[int] | None = None,
     ) -> None:
         """Executes the full media lifecycle: download -> tag -> package -> complete."""
         temp_dir = get_job_temp_dir(job_id)
@@ -1463,9 +2004,48 @@ class JobManager:
         # Durable SQLite writes are coalesced to at most once per 1.5s, >= 5% delta, or >= 99%.
         last_db_write_time = [0.0]
         last_db_write_percent = [-1.0]
+        last_track_status: dict[int, str] = {}
+
+        def _resolve_progress_track_index(raw_idx: int | None) -> int | None:
+            if not is_playlist:
+                return 1
+            if raw_idx is None:
+                return None
+            if selected_indices:
+                if raw_idx in selected_indices:
+                    return raw_idx
+                if 1 <= raw_idx <= len(selected_indices):
+                    return selected_indices[raw_idx - 1]
+            return raw_idx
 
         def _progress_bridge(event: ProgressEvent) -> None:
+            mapped_track_idx = _resolve_progress_track_index(event.track_index)
+            if mapped_track_idx is not None:
+                event.track_index = mapped_track_idx
+                if is_playlist and selected_indices:
+                    event.total_tracks = len(selected_indices)
+                elif not is_playlist:
+                    event.total_tracks = 1
+
             context.emit(event)
+
+            if mapped_track_idx is not None and event.stage in (
+                TrackStatus.DOWNLOADING.value,
+                TrackStatus.CONVERTING.value,
+            ):
+                if last_track_status.get(mapped_track_idx) != event.stage:
+                    last_track_status[mapped_track_idx] = event.stage
+                    try:
+                        with get_db_write() as conn:
+                            update_track_status(
+                                conn,
+                                job_id=job_id,
+                                track_index=mapped_track_idx,
+                                status=event.stage,
+                            )
+                    except Exception as track_err:
+                        logger.debug("Track status DB update error: %s", track_err)
+
             now = time.time()
             percent_delta = abs(event.percent - last_db_write_percent[0])
             time_delta = now - last_db_write_time[0]
@@ -1486,6 +2066,8 @@ class JobManager:
                             progress=int(event.percent),
                             speed=event.speed_bytes,
                             eta=event.eta_seconds,
+                            downloaded_bytes=event.downloaded_bytes,
+                            total_bytes=event.total_bytes,
                         )
                 except Exception as e:
                     logger.debug("Progress DB write coalescing error: %s", e)
@@ -1502,6 +2084,9 @@ class JobManager:
             cancel_event=context.cancel_event,
             profile=profile,
             quality=quality,
+            video_container=video_container,
+            video_resolution=video_resolution,
+            available_heights=available_heights,
         )
 
         if context.cancel_event.is_set():
@@ -1541,6 +2126,16 @@ class JobManager:
         ]
 
         if not downloaded_media_files:
+            with get_db_write() as conn:
+                for t_row in get_tracks_for_job(conn, job_id):
+                    if t_row["status"] != TrackStatus.COMPLETED.value:
+                        update_track_status(
+                            conn,
+                            job_id=job_id,
+                            track_index=t_row["track_index"],
+                            status=TrackStatus.FAILED.value,
+                            error_message="No downloadable media produced for track.",
+                        )
             raise FileNotFoundError(
                 f"No media files found in scratchpad '{temp_dir}' after download."
             )
@@ -1559,8 +2154,10 @@ class JobManager:
                         ffmpeg_bin,
                         "-y",
                         "-nostdin",
+                        "-protocol_whitelist",
+                        "file,pipe",
                         "-i",
-                        str(media_file),
+                        str(media_file.resolve()),
                         "-vn",
                         "-c:a",
                         "copy",
@@ -1608,23 +2205,56 @@ class JobManager:
             if len(date_str) >= 4 and date_str[:4].isdigit():
                 scraped_year = int(date_str[:4])
 
+        surviving_entries: list[dict[str, Any]] = [
+            e
+            for e in (info.get("entries") or [])
+            if isinstance(e, dict)
+        ]
+        succeeded_track_indices: set[int] = set()
+
         for idx, src_file in enumerate(sorted(downloaded_media_files), start=1):
             if context.cancel_event.is_set():
                 raise DownloadCancelledException("Cancelled during tagging.")
 
             raw_stem = src_file.stem
-            clean_track_title = (
-                raw_stem[6:]
-                if is_playlist and len(raw_stem) > 5 and raw_stem[:3].isdigit()
-                else raw_stem
-            )
-            clean_track_title = sanitize_filename(clean_track_title)
+            prefix_match = re.match(r"^(\d{3})\s*-\s*(.*)$", raw_stem)
+            parsed_prefix_idx: int | None = None
+            if is_playlist and prefix_match:
+                parsed_prefix_idx = int(prefix_match.group(1))
+                clean_track_title = sanitize_filename(prefix_match.group(2))
+            elif is_playlist and len(raw_stem) > 5 and raw_stem[:3].isdigit():
+                parsed_prefix_idx = int(raw_stem[:3])
+                clean_track_title = sanitize_filename(raw_stem[6:])
+            else:
+                clean_track_title = sanitize_filename(raw_stem)
 
-            track_num = (
-                selected_indices[idx - 1]
-                if (selected_indices and idx <= len(selected_indices))
-                else idx
-            )
+            if is_playlist:
+                if selected_indices:
+                    if parsed_prefix_idx is not None and parsed_prefix_idx in selected_indices:
+                        track_num = parsed_prefix_idx
+                    elif (
+                        parsed_prefix_idx is not None
+                        and 1 <= parsed_prefix_idx <= len(selected_indices)
+                        and len(downloaded_media_files) == len(selected_indices)
+                    ):
+                        track_num = selected_indices[parsed_prefix_idx - 1]
+                    elif idx <= len(surviving_entries) and isinstance(
+                        surviving_entries[idx - 1].get("playlist_index"), int
+                    ):
+                        track_num = int(surviving_entries[idx - 1]["playlist_index"])
+                    elif parsed_prefix_idx is not None:
+                        track_num = parsed_prefix_idx
+                    elif idx <= len(selected_indices):
+                        track_num = selected_indices[idx - 1]
+                    else:
+                        track_num = idx
+                elif parsed_prefix_idx is not None:
+                    track_num = parsed_prefix_idx
+                else:
+                    track_num = idx
+                succeeded_track_indices.add(track_num)
+            else:
+                track_num = idx
 
             # Resolve per-track or global metadata overrides
             track_override: MetadataOverride | None = None
@@ -1698,7 +2328,18 @@ class JobManager:
             shutil.move(src_file, dest_file)
             final_files.append(dest_file)
 
-            # Tag audio file
+            # Tag audio/video file and update per-track DB status (M25)
+            try:
+                with get_db_write() as conn:
+                    update_track_status(
+                        conn,
+                        job_id=job_id,
+                        track_index=track_num if is_playlist else 1,
+                        status=TrackStatus.TAGGING.value,
+                    )
+            except Exception as track_err:
+                logger.debug("Track tagging DB update error: %s", track_err)
+
             tag_audio_file(
                 file_path=dest_file,
                 title=final_title,
@@ -1715,18 +2356,50 @@ class JobManager:
             if track_duration > 0:
                 completed_track_durations.append(track_duration)
 
-            # Register track in DB
-            if is_playlist:
-                with get_db_write() as conn:
-                    add_track_to_job(
-                        conn=conn,
-                        job_id=job_id,
-                        track_index=track_num,
-                        track_title=final_title,
-                        duration=track_duration,
-                    )
+            db_track_idx = track_num if is_playlist else 1
+            with get_db_write() as conn:
+                add_track_to_job(
+                    conn=conn,
+                    job_id=job_id,
+                    track_index=db_track_idx,
+                    track_title=final_title,
+                    duration=track_duration,
+                )
+                update_track_status(
+                    conn,
+                    job_id=job_id,
+                    track_index=db_track_idx,
+                    status=TrackStatus.COMPLETED.value,
+                )
+
+        # Record failed playlist tracks explicitly (M26)
+        partial_failure_note: str | None = None
+        if is_playlist:
+            with get_db_write() as conn:
+                existing_tracks = get_tracks_for_job(conn, job_id)
+                expected_indices: list[int] = list(selected_indices or [])
+                for t_row in existing_tracks:
+                    if t_row["track_index"] not in expected_indices:
+                        expected_indices.append(t_row["track_index"])
+                failed_missing = [
+                    exp_idx
+                    for exp_idx in expected_indices
+                    if exp_idx not in succeeded_track_indices
+                ]
+                for fail_idx in failed_missing:
+                    if not any(t["track_index"] == fail_idx for t in existing_tracks):
+                        add_track_to_job(conn, job_id, fail_idx, f"Track {fail_idx}", 0)
                     update_track_status(
-                        conn, job_id=job_id, track_index=track_num, status="completed"
+                        conn,
+                        job_id=job_id,
+                        track_index=fail_idx,
+                        status=TrackStatus.FAILED.value,
+                        error_message="Track failed or unavailable during playlist extraction.",
+                    )
+                if failed_missing:
+                    partial_failure_note = (
+                        f"{len(succeeded_track_indices)} succeeded, "
+                        f"{len(failed_missing)} failed (retry failed tracks individually)."
                     )
 
         # Step 3: Archive packaging (Package ZIP for playlists or multi-file downloads)
@@ -1824,11 +2497,14 @@ class JobManager:
                     eta=0,
                     file_path=str(final_delivery_path),
                     file_size=total_size,
+                    downloaded_bytes=total_size,
+                    total_bytes=total_size,
                     title=media_title,
                     artist=final_job_artist,
                     album=final_job_album,
                     duration_seconds=final_duration_seconds,
                     media_type=final_media_type,
+                    error_message=partial_failure_note,
                 )
             self._active_estimated_bytes.pop(job_id, None)
 
@@ -1840,6 +2516,9 @@ class JobManager:
                 speed_bytes=0.0,
                 eta_seconds=0,
                 current_track=media_title,
+                downloaded_bytes=total_size,
+                total_bytes=total_size,
+                file_size=total_size,
             )
         )
         logger.info(
@@ -1865,6 +2544,21 @@ class JobManager:
 
         try:
             with get_db_write() as conn:
+                if status == JobStatus.FAILED:
+                    for t_row in get_tracks_for_job(conn, job_id):
+                        if t_row["status"] in (
+                            TrackStatus.PENDING.value,
+                            TrackStatus.DOWNLOADING.value,
+                            TrackStatus.CONVERTING.value,
+                            TrackStatus.TAGGING.value,
+                        ):
+                            update_track_status(
+                                conn,
+                                job_id=job_id,
+                                track_index=t_row["track_index"],
+                                status=TrackStatus.FAILED.value,
+                                error_message=safe_error_msg or "Job failed.",
+                            )
                 update_job_status(
                     conn,
                     job_id=job_id,
@@ -1874,6 +2568,7 @@ class JobManager:
         except Exception as e:
             logger.error("Failed to record terminal state for job '%s': %s", job_id, e)
 
+        self._dequeue_job_order(job_id)
         with self._registry_lock:
             context = self._active_jobs.pop(job_id, None)
 
@@ -1895,6 +2590,340 @@ class JobManager:
         """Retrieves job status from SQLite, optionally checking session ownership."""
         with get_db_read() as conn:
             return get_job(conn, job_id, session_id=session_id)
+
+    def retry_failed_track(
+        self,
+        job_id: str,
+        track_index: int,
+        session_id: str | None = None,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Retries a single failed track in an existing playlist job."""
+        if not session_id:
+            raise JobNotFoundException("Job not found")
+
+        with get_db_read() as conn:
+            job = get_job(conn, job_id, session_id=session_id)
+            if not job:
+                raise JobNotFoundException("Job not found")
+            tracks = get_tracks_for_job(conn, job_id)
+
+        if job.get("status") in ACTIVE_JOB_STATUSES or self.is_job_active(job_id):
+            raise JobConflictException(
+                "Cannot retry an individual track while the job is currently active."
+            )
+
+        target_track = next((t for t in tracks if t.get("track_index") == track_index), None)
+        if not target_track:
+            raise JobNotFoundException(f"Track {track_index} not found in job '{job_id}'.")
+        if target_track.get("status") != TrackStatus.FAILED.value:
+            raise ValueError(
+                f"Track {track_index} is '{target_track.get('status')}', not failed."
+            )
+
+        validate_url(job["url"], resolve_dns=True)
+        claimed_probe = self.circuit_breaker.before_call()
+
+        try:
+            with self._quota_lock:
+                self._enforce_global_disk_reservation_locked(need_bytes=0, exclude_job_id=job_id)
+                self.enforce_session_storage_quota(
+                    session_id=session_id,
+                    estimated_bytes=0,
+                    exclude_job_id=job_id,
+                )
+                with get_db_write() as conn:
+                    update_track_status(
+                        conn,
+                        job_id=job_id,
+                        track_index=track_index,
+                        status=TrackStatus.DOWNLOADING.value,
+                        error_message="",
+                    )
+                    update_job_status(
+                        conn,
+                        job_id=job_id,
+                        status=JobStatus.DOWNLOADING.value,
+                        error_message="",
+                    )
+        except Exception:
+            self.circuit_breaker.release_probe(claimed_probe)
+            raise
+
+        context = JobContext(job_id, request_id=request_id)
+        with self._registry_lock:
+            self._active_jobs[job_id] = context
+
+        try:
+            future = self._executor.submit(
+                self._run_single_track_retry,
+                job=job,
+                track=target_track,
+                context=context,
+                session_id=session_id,
+                cb_probe_claimed=claimed_probe,
+            )
+            context.future = future
+        except Exception:
+            self.circuit_breaker.release_probe(claimed_probe)
+            with self._registry_lock:
+                self._active_jobs.pop(job_id, None)
+            raise
+
+        return {
+            "job_id": job_id,
+            "track_index": track_index,
+            "status": TrackStatus.DOWNLOADING.value,
+        }
+
+    def _run_single_track_retry(
+        self,
+        job: dict[str, Any],
+        track: dict[str, Any],
+        context: JobContext,
+        session_id: str | None = None,
+        cb_probe_claimed: bool = False,
+    ) -> None:
+        """Worker task downloading and merging a single failed track into the parent output."""
+        job_id = str(job["id"])
+        track_index = int(track["track_index"])
+        retry_temp_dir = get_job_temp_dir(f"{job_id}_retry_{track_index}")
+        completed_dir = get_job_completed_dir(job_id)
+        cb_outcome_recorded = False
+        token = None
+        if context.request_id:
+            from app.core.logging import reset_request_id, set_request_id
+
+            token = set_request_id(context.request_id)
+
+        def _cleanup_retry_temp() -> None:
+            cleanup_job_temp_dir(f"{job_id}_retry_{track_index}")
+
+        try:
+            profile_str = str(job.get("profile") or DownloadProfile.STANDARD.value)
+            format_str = str(job.get("format") or "mp3_320")
+            quality_str = str(job.get("quality") or "320")
+            is_video = format_str.lower() in {c.value for c in VideoContainer}
+
+            def _track_progress(event: ProgressEvent) -> None:
+                event.track_index = track_index
+                context.emit(event)
+
+            info = execute_download(
+                job_id=job_id,
+                url=job["url"],
+                temp_dir=retry_temp_dir,
+                target_format=format_str,
+                is_playlist=True,
+                selected_indices=[track_index],
+                progress_callback=_track_progress,
+                cancel_event=context.cancel_event,
+                profile=profile_str,
+                quality=quality_str,
+                video_container=format_str if is_video else None,
+                video_resolution=quality_str if is_video else None,
+            )
+
+            downloaded = [
+                f
+                for f in sorted(retry_temp_dir.iterdir())
+                if f.is_file() and f.suffix.lower() in MEDIA_EXTENSIONS
+            ]
+            if not downloaded:
+                raise FileNotFoundError(f"Track {track_index} did not produce a media file.")
+
+            src_file = downloaded[0]
+            if format_str.strip().lower() == "aac" and src_file.suffix.lower() != ".aac":
+                ffmpeg_bin = get_ffmpeg_path()
+                target_aac = src_file.with_suffix(".aac")
+                copy_res = subprocess.run(  # noqa: S603
+                    [
+                        ffmpeg_bin,
+                        "-y",
+                        "-nostdin",
+                        "-protocol_whitelist",
+                        "file,pipe",
+                        "-i",
+                        str(src_file.resolve()),
+                        "-vn",
+                        "-c:a",
+                        "copy",
+                        "-f",
+                        "adts",
+                        str(target_aac),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    shell=False,
+                    check=False,
+                    timeout=180,
+                )
+                if copy_res.returncode != 0 or not target_aac.exists():
+                    convert_audio(
+                        src_file, target_aac, target_format="aac", quality_kbps=quality_str
+                    )
+                if src_file.exists():
+                    src_file.unlink()
+                src_file = target_aac
+
+            raw_stem = src_file.stem
+            prefix_match = re.match(r"^(\d{3})\s*-\s*(.*)$", raw_stem)
+            clean_title = (
+                sanitize_filename(prefix_match.group(2))
+                if prefix_match
+                else sanitize_filename(raw_stem)
+            )
+            final_title = (
+                clean_title
+                or str(track.get("track_title") or "")
+                or f"Track {track_index}"
+            )
+            final_artist = str(job.get("artist") or info.get("uploader") or "Unknown Artist")
+            final_album = str(job.get("album") or job.get("title") or "Unknown Album")
+
+            safe_dest_name = format_track_filename(
+                title=final_title,
+                extension=src_file.suffix,
+                track_index=track_index,
+            )
+            staged_track = safe_path_join(completed_dir, safe_dest_name)
+            shutil.move(src_file, staged_track)
+            tag_audio_file(
+                file_path=staged_track,
+                title=final_title,
+                artist=final_artist,
+                album=final_album,
+                track_number=track_index,
+            )
+
+            existing_file_str = job.get("file_path")
+            existing_path = Path(existing_file_str) if existing_file_str else None
+            if (
+                existing_path
+                and existing_path.exists()
+                and existing_path.suffix.lower() == ".zip"
+                and existing_path.resolve().is_relative_to(settings.COMPLETED_DIR.resolve())
+            ):
+                final_delivery_path, total_size = merge_track_into_archive(
+                    existing_zip_path=existing_path,
+                    new_track_file=staged_track,
+                    track_index=track_index,
+                )
+                if staged_track.exists():
+                    staged_track.unlink()
+            else:
+                final_delivery_path, total_size = create_playlist_zip(
+                    job_id=job_id,
+                    job_completed_dir=completed_dir,
+                    playlist_title=str(job.get("album") or job.get("title") or "playlist"),
+                    cancel_event=context.cancel_event,
+                    reclaim_source_files=True,
+                )
+
+            with get_db_write() as conn:
+                add_track_to_job(
+                    conn=conn,
+                    job_id=job_id,
+                    track_index=track_index,
+                    track_title=final_title,
+                    duration=int(track.get("duration") or 0),
+                )
+                update_track_status(
+                    conn,
+                    job_id=job_id,
+                    track_index=track_index,
+                    status=TrackStatus.COMPLETED.value,
+                    error_message="",
+                )
+                all_tracks = get_tracks_for_job(conn, job_id)
+                remaining_failed = sum(
+                    1 for t in all_tracks if t["status"] == TrackStatus.FAILED.value
+                )
+                remaining_ok = sum(
+                    1 for t in all_tracks if t["status"] == TrackStatus.COMPLETED.value
+                )
+                note = (
+                    f"{remaining_ok} succeeded, {remaining_failed} failed "
+                    "(retry failed tracks individually)."
+                    if remaining_failed > 0
+                    else ""
+                )
+                update_job_status(
+                    conn,
+                    job_id=job_id,
+                    status=JobStatus.COMPLETED.value,
+                    progress=100,
+                    speed=0.0,
+                    eta=0,
+                    file_path=str(final_delivery_path),
+                    file_size=total_size,
+                    downloaded_bytes=total_size,
+                    total_bytes=total_size,
+                    error_message=note,
+                )
+
+            self.circuit_breaker.record_success()
+            cb_outcome_recorded = True
+            context.emit(
+                ProgressEvent(
+                    job_id=job_id,
+                    stage="completed",
+                    percent=100.0,
+                    speed_bytes=0.0,
+                    eta_seconds=0,
+                    current_track=str(job.get("title") or final_title),
+                    track_index=track_index,
+                    total_tracks=len(all_tracks),
+                    downloaded_bytes=total_size,
+                    total_bytes=total_size,
+                    file_size=total_size,
+                )
+            )
+        except Exception as exc:
+            if not is_disk_full_error(exc):
+                self.circuit_breaker.record_failure()
+                cb_outcome_recorded = True
+            raw_err = redact_secrets(str(exc))
+            clean_err = re.sub(r"[A-Za-z]:\\[^\s]+", "[path]", raw_err)
+            existing_file_str = job.get("file_path")
+            has_existing = bool(existing_file_str and Path(existing_file_str).exists())
+            with get_db_write() as conn:
+                update_track_status(
+                    conn,
+                    job_id=job_id,
+                    track_index=track_index,
+                    status=TrackStatus.FAILED.value,
+                    error_message=clean_err,
+                )
+                update_job_status(
+                    conn,
+                    job_id=job_id,
+                    status=(
+                        JobStatus.COMPLETED.value if has_existing else JobStatus.FAILED.value
+                    ),
+                    error_message=f"Track {track_index} retry failed: {clean_err}",
+                )
+            context.emit(
+                ProgressEvent(
+                    job_id=job_id,
+                    stage=(
+                        JobStatus.COMPLETED.value if has_existing else JobStatus.FAILED.value
+                    ),
+                    percent=100.0 if has_existing else 0.0,
+                    speed_bytes=0.0,
+                    eta_seconds=0,
+                    current_track=clean_err,
+                    track_index=track_index,
+                )
+            )
+        finally:
+            _cleanup_retry_temp()
+            if not cb_outcome_recorded:
+                self.circuit_breaker.release_probe(cb_probe_claimed)
+            with self._registry_lock:
+                self._active_jobs.pop(job_id, None)
+            if token is not None:
+                reset_request_id(token)
 
     @staticmethod
     def _cleanup_job_storage(job_id: str, file_path_str: str | None = None) -> bool:
@@ -2033,11 +3062,32 @@ class JobManager:
     def shutdown(self, wait: bool = True) -> None:
         """Gracefully terminates the worker thread pool."""
         logger.info("Shutting down JobManager worker pool...")
+        with self._queue_lock:
+            pending_queued_ids = list(self._queued_order)
+            self._queued_order.clear()
         with self._registry_lock:
             active_contexts = list(self._active_jobs.values())
         for ctx in active_contexts:
             ctx.cancel_event.set()
         self._executor.shutdown(wait=wait, cancel_futures=True)
+        for ctx in active_contexts:
+            is_unstarted = ctx.job_id in pending_queued_ids or (
+                ctx.future is not None and ctx.future.cancelled()
+            )
+            if is_unstarted:
+                with self._quota_lock:
+                    self._active_estimated_bytes.pop(ctx.job_id, None)
+                with get_db_write() as conn:
+                    row = get_job(conn, ctx.job_id)
+                    if row and row.get("status") == JobStatus.QUEUED.value:
+                        update_job_status(
+                            conn,
+                            job_id=ctx.job_id,
+                            status=JobStatus.CANCELLED.value,
+                            error_message="Job cancelled due to server shutdown.",
+                        )
+                with self._registry_lock:
+                    self._active_jobs.pop(ctx.job_id, None)
 
 
 # Singleton instance for application-wide service usage
