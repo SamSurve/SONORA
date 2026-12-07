@@ -8,6 +8,8 @@ import asyncio
 import json
 import logging
 import math
+import threading
+from collections import deque
 from collections.abc import AsyncGenerator, Iterator
 from pathlib import Path
 from typing import Any
@@ -32,6 +34,7 @@ from app.core.security import (
     SSRFSecurityException,
     extract_client_ip,
     parse_http_range,
+    validate_url,
 )
 from app.core.session import get_or_create_session_id
 from app.db.database import get_db_read
@@ -39,6 +42,7 @@ from app.db.repository import get_job, get_tracks_for_job, list_jobs_paginated
 from app.engine.ytdlp_engine import ProgressEvent
 from app.models.metadata import MetadataOverride, strip_control_characters
 from app.services.job_manager import (
+    CircuitBreakerOpenException,
     InvalidFormatException,
     JobConflictException,
     JobManager,
@@ -282,6 +286,56 @@ def _enqueue_sse_event(
         pass
 
 
+class SSEBackpressureBuffer:
+    """Thread-safe bounded SSE ring buffer with single-flight event-loop wakeup (M43)."""
+
+    def __init__(self, maxsize: int, loop: asyncio.AbstractEventLoop) -> None:
+        self.maxsize = max(1, int(maxsize))
+        self._loop = loop
+        self._buffer: deque[ProgressEvent] = deque(maxlen=self.maxsize)
+        self._lock = threading.Lock()
+        self._wake_event = asyncio.Event()
+        self._wake_scheduled = False
+        self.dropped_count = 0
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._buffer)
+
+    def push(self, event: ProgressEvent) -> None:
+        should_wake = False
+        with self._lock:
+            if len(self._buffer) >= self.maxsize:
+                self.dropped_count += 1
+            self._buffer.append(event)
+            if not self._wake_scheduled:
+                self._wake_scheduled = True
+                should_wake = True
+        if should_wake:
+            try:
+                self._loop.call_soon_threadsafe(self._wake_event.set)
+            except RuntimeError:
+                with self._lock:
+                    self._wake_scheduled = False
+
+    async def drain_or_wait(self, timeout: float = 1.0) -> list[ProgressEvent]:
+        with self._lock:
+            if self._buffer:
+                items = list(self._buffer)
+                self._buffer.clear()
+                self._wake_scheduled = False
+                return items
+            self._wake_event.clear()
+            self._wake_scheduled = False
+
+        await asyncio.wait_for(self._wake_event.wait(), timeout=timeout)
+        with self._lock:
+            items = list(self._buffer)
+            self._buffer.clear()
+            self._wake_scheduled = False
+            return items
+
+
 @router.post("/metadata")
 async def inspect_metadata(
     payload: MetadataRequest, request: Request, response: Response
@@ -294,13 +348,28 @@ async def inspect_metadata(
         response,
         detail_message="Metadata inspection rate limit exceeded. Please wait before retrying.",
     )
+    claimed_probe = False
+    cb_outcome_recorded = False
     try:
+        validate_url(payload.url, resolve_dns=False)
+        claimed_probe = manager.circuit_breaker.before_call()
         # Run blocking metadata extraction in threadpool to keep event loop responsive
         loop = asyncio.get_running_loop()
         result = await loop.run_in_executor(
             None, extract_metadata, payload.url, payload.is_playlist
         )
+        manager.circuit_breaker.record_success()
+        cb_outcome_recorded = True
         return {"status": "success", "data": result}
+    except CircuitBreakerOpenException as e:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": ErrorCode.CIRCUIT_BREAKER_OPEN.value,
+                "message": redact_secrets(str(e)),
+            },
+            headers={**rate_headers, "Retry-After": str(e.retry_after_seconds)},
+        ) from e
     except (InvalidURLException, SSRFSecurityException) as e:
         logger.warning("SSRF / Invalid URL rejected in metadata extraction: %s", e)
         raise HTTPException(
@@ -314,6 +383,8 @@ async def inspect_metadata(
             headers=rate_headers,
         ) from e
     except Exception as e:
+        manager.circuit_breaker.record_failure()
+        cb_outcome_recorded = True
         logger.error("Metadata extraction error: %s", e)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -323,6 +394,9 @@ async def inspect_metadata(
             },
             headers=rate_headers,
         ) from e
+    finally:
+        if claimed_probe and not cb_outcome_recorded:
+            manager.circuit_breaker.release_probe(claimed_probe)
 
 
 @router.post("/jobs", status_code=status.HTTP_201_CREATED)
@@ -435,6 +509,15 @@ async def create_download_job(
                 "message": redact_secrets(str(e)),
             },
             headers=rate_headers,
+        ) from e
+    except CircuitBreakerOpenException as e:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": ErrorCode.CIRCUIT_BREAKER_OPEN.value,
+                "message": redact_secrets(str(e)),
+            },
+            headers={**rate_headers, "Retry-After": str(e.retry_after_seconds)},
         ) from e
     except Exception as e:
         logger.error("Failed to submit download job: %s", e)
@@ -648,6 +731,15 @@ async def retry_job_execution(
             },
             headers=rate_headers,
         ) from e
+    except CircuitBreakerOpenException as e:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": ErrorCode.CIRCUIT_BREAKER_OPEN.value,
+                "message": redact_secrets(str(e)),
+            },
+            headers={**rate_headers, "Retry-After": str(e.retry_after_seconds)},
+        ) from e
     except Exception as e:
         logger.error("Failed to retry download job '%s': %s", job_id, e)
         raise HTTPException(
@@ -777,14 +869,11 @@ async def stream_job_events(job_id: str, request: Request) -> StreamingResponse:
 
     async def event_generator() -> AsyncGenerator[str, None]:
         queue_maxsize = max(1, int(settings.SSE_QUEUE_MAXSIZE))
-        queue: asyncio.Queue[ProgressEvent | None] = asyncio.Queue(maxsize=queue_maxsize)
         loop = asyncio.get_running_loop()
+        buffer = SSEBackpressureBuffer(maxsize=queue_maxsize, loop=loop)
 
         def on_event(event: ProgressEvent) -> None:
-            try:
-                loop.call_soon_threadsafe(_enqueue_sse_event, queue, event)
-            except RuntimeError:
-                pass
+            buffer.push(event)
 
         if context:
             context.add_listener(on_event)
@@ -827,9 +916,10 @@ async def stream_job_events(job_id: str, request: Request) -> StreamingResponse:
 
             while True:
                 try:
-                    # Wait for event with timeout to periodically poll DB status
-                    event = await asyncio.wait_for(queue.get(), timeout=1.0)
-                    if event:
+                    # Wait for coalesced events with timeout to periodically poll DB status
+                    events = await buffer.drain_or_wait(timeout=1.0)
+                    reached_terminal = False
+                    for event in events:
                         is_failed_stage = event.stage == JobStatus.FAILED.value
                         safe_track = (
                             _sanitize_error_message(event.current_track)
@@ -847,6 +937,7 @@ async def stream_job_events(job_id: str, request: Request) -> StreamingResponse:
                             "progress": event.percent,
                             "speed": event.speed_bytes,
                             "eta": event.eta_seconds,
+                            "title": safe_track,
                             "current_title": safe_track,
                             "current_track": safe_track,
                             "total_tracks": event.total_tracks,
@@ -857,7 +948,10 @@ async def stream_job_events(job_id: str, request: Request) -> StreamingResponse:
                             event_data["error_message"] = safe_track
                         yield f"data: {json.dumps(event_data)}\n\n"
                         if event.stage in terminal_states:
+                            reached_terminal = True
                             break
+                    if reached_terminal:
+                        break
                 except TimeoutError:
                     # Check DB status periodically with session verification
                     with get_db_read() as conn:

@@ -1,27 +1,26 @@
 # SONORA — PROJECT STATE
 
-**Current Phase:** Post-`1cc02a4` Worktree Reconciliation & Verification (`PLAN.md` Batch 1)
-**Previous Commits:** `9913a28` (`origin/master`) -> `1cc02a4` (`feat(security): harden core constants, sessions, logging, and runtime yt-dlp SSRF protection`)
+**Current Phase:** Phase B Batch 06 Complete (`M41–M45` Release Gate Verified Locally)
+**Local HEAD:** `f5350aa` (`feat(ui): complete M40 mobile responsiveness, WCAG AA contrast, and keyboard accessibility`) — `1` commit ahead of `origin/master` (`e4ef740`), plus clean uncommitted `M41–M45` changes awaiting owner review/approval.
 **Remote:** `https://github.com/SamSurve/SONORA.git`
-**Branch:** `master` (local commits `1cc02a4` and Batch 1 unpushed)
-**Status:** Mixed Committed + Uncommitted Worktree — see Section 0A for exact **Committed**, **Uncommitted**, **Tested**, and **Unverified** status
+**Branch:** `master` (unpushed)
+**Status:** Verified Locally through `M40` (`f5350aa`) + `M41–M45` in working tree (no commit or push performed).
 
 ---
 
-## 0A. Reconciled Git, Verification & Worktree State (`2026-12-04`)
+## 0A. Reconciled Git, Verification & Worktree State (`2026-12-07`)
 
 | Workstream | Git Status | Verification Status | Evidence / Notes |
 | :--- | :--- | :--- | :--- |
-| **Phases 1–6 Baseline (`fce58b0`..`9913a28`)** | **Committed (`origin/master`)** | Historical passes recorded; full current suite **UNVERIFIED** | Core app, profiles, metadata editor, library, SEO/probes, Dockerfile, CI workflow. |
-| **Legacy Preservation (`app.py`, `music_fixer.py`, `templates/index.html`, `ffmpeg.exe`)** | **Committed / Protected** | **TESTED & PASSED (`2026-12-04`)** | `tests/test_preservation.py` (`4/4` passed in current session). |
-| **Commit `1cc02a4` (`SEC-01` session, `metadata.py`, `M16` `ytdlp_engine.py`, `test_ytdlp_ssrf_runtime.py`, `test_security.py`)** | **Committed (unpushed)** | **UNVERIFIED** in current session | Clean in working tree; `app/core/{config,constants,logging,security}.py` have further uncommitted post-`1cc02a4` edits. |
-| **Batch 1 Docs & Manifest (`migration/parts.json`, `STATE.md`, `TASKS.md`, `ROADMAP.md`, `PHASE_B.md`)** | **Committed (Batch 1, unpushed)** | `tests/test_push_part.py`, `tests/test_preservation.py`, Ruff, and `push_part.py plan` verified | Reconciled against `1cc02a4` and worktree; full `M16–M20` runtime remains unverified. |
-| **Nuclear Repairs (`SEC-01`–`LOG-01` remaining diffs) & `migration/push_part.py`** | **Uncommitted (`M` / `??`)** | `push_part.py` Ruff clean; `test_push_part.py` tracks worktree | Historical `REPAIR_*.md` entries predate current post-`1cc02a4` edits; re-verification required. |
-| **`M17` Offline DNS Fixes (`conftest.py`, modified tests)** | **Uncommitted (`M`)** | **UNVERIFIED** | `mock_public_dns` exists in `tests/conftest.py`; full `pytest` and `ruff` not yet run. |
-| **`M18–M20` & Batch A Core Hardening (`constants.py`, `audio_tagger.py`, `metadata_service.py`, `job_manager.py`, `endpoints.py`, `index.html`, `app.js`, new tests)** | **Uncommitted (`M` / `??`)** | **UNVERIFIED** | Code and test files exist on disk, **not complete** until diffs are inspected and `pytest` + `ruff` pass. |
-| **`PLAN.md`** | **Uncommitted (`??`)** | Active 5-file batch plan | Assigned to Part 5 in `migration/parts.json` for later delivery. |
+| **M40 Commit (`f5350aa`) & Prior Phase B (`M16–M20`, `M24`, `M27`, `M28`, `M32–M40`)** | **Committed (`master`, unpushed)** | **PASSED** (`518 passed in 28.07s` + 0 Ruff errors at `f5350aa`) | Includes SSRF runtime hooks (`M16`), offline `mock_public_dns` & Ruff cleanup (`M17`), profile/audio matrix/guardrails (`M18–M20`), ZIP limits (`M27`), duration/filesize limits (`M28`), `connectSSE`/cancel (`M32`), startup recovery (`M33`), rate/SSE limits (`M34`), session delete (`M35`), library metadata/filters (`M36`), session quotas (`M37`), CSP/HSTS/Range `206`/pure DOM (`M38`), log secret redaction (`M39`), and mobile/accessibility (`M40`). |
+| **M41 — Headless Browser E2E Suite** | **Uncommitted in working tree** | **PASSED** (`tests/test_browser_e2e.py`, live Uvicorn + headless Chrome CDP) | Covers `360x800` & `1280x800` overflow/touch targets, dark/light persistence, Escape focus restore, inspect -> edit -> SSE download -> HTTP `200`/`206`, Library actions, and XSS DOM safety; fixed `settings.DATA_DIR` log bug and `worker_pool` inspection. (`playwright` **unverified** / not installed; Chrome CDP E2E **verified**.) |
+| **M42 — Docker Runtime Hardening** | **Uncommitted in working tree** | **PASSED** (static Compose/Dockerfile/`PYTHONUSERBASE`/readyz checks; live daemon **CI-only**) | Pinned `user: "1000:1000"` in `docker-compose.yml`, set `PYTHONUSERBASE=/home/sonora/.local`, `HOME`/`TMPDIR`/`XDG_CACHE_HOME=/tmp`, `chmod -R a+rX /home/sonora/.local`, `chmod 750 /app/data` in `Dockerfile`, expanded `.dockerignore`, set `cachedir: False` in `ytdlp_engine.py`, non-mutating `worker_pool`-aware `/readyz`, added CI `docker-smoke` job (`CI-only`). |
+| **M43 — DB, SSE & Streaming Performance** | **Uncommitted in working tree** | **PASSED** (`tests/test_performance_m43.py`) | Added `idx_jobs_session_created` composite index + correlated subquery track count (`EXPLAIN QUERY PLAN` scan elimination), bounded `SSEBackpressureBuffer` coalescing, and `<=64 KiB` chunk streaming verification. |
+| **M44 — Disk Reservation & Circuit Breaker** | **Uncommitted in working tree** | **PASSED** (`tests/test_resilience_m44.py`, half-open probe release verified) | Added atomic in-memory + DB `reserved_bytes` ledger preventing multi-worker TOCTOU disk overcommit, plus `CircuitBreaker` (`CIRCUIT_BREAKER_THRESHOLD=5`, `60s` cooldown, `release_probe()` for non-upstream aborts) emitting `503` + `Retry-After` on `/metadata`, `/jobs`, and `/jobs/{id}/retry`. |
+| **M45 — Release Gate & Docs Sync** | **Uncommitted in working tree** | **PASSED** (Docs, `migration/parts.json`, Ruff `S` + full `pytest`, preservation, diff review, `.venv` `python-multipart 0.0.34`) | Upgraded `.venv` `python-multipart` (`0.0.12` -> `0.0.34`) matching `>=0.0.20`; synchronized docs & manifest; preserved legacy files (`tests/test_preservation.py`); explicitly classified `docker-smoke` (`CI-only`), `playwright`/`pip-audit`/`bandit` (`unverified`). |
+| **Partial / Deferred Phase B Items (`M21`–`M26`, `M29`–`M31`)** | **Tracked Open** | Not claimed complete | Remaining items: UI video container/resolution wiring (`M21`), direct FFmpeg `-protocol_whitelist` on `convert_audio`/`JobManager` AAC copy (`M22`), `POST /api/v1/uploads/jobs` (`M23`), live per-track progress/retry (`/tracks/{idx}/retry`) & multi-job queue tray (`M25`/`M26`/`M29`/`M30`/`M31`). |
 
-> **Historical Status Note:** The matrices below (`Sections 0–7`) preserve earlier `FIXED` / `COMPLETED` labels from historical sprint and repair reports (`3de1eda` / `CHANGELOG.md`). Because those working-tree diffs were not all committed and several files were subsequently modified, treat uncommitted entries as **code present / UNVERIFIED** until `PLAN.md` verification batches pass.
+> **Historical Status Note:** Sections `0–7` below are preserved as historical sprint/repair audit logs from earlier baselines. Active current state is summarized in Section `0A` above.
 
 ---
 

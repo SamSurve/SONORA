@@ -48,7 +48,7 @@ class TestArchivePackager:
         empty_dir.mkdir()
         (empty_dir / "random.txt").write_bytes(b"not audio")
 
-        with pytest.raises(FileNotFoundError, match="No finalized audio tracks found"):
+        with pytest.raises(FileNotFoundError, match=r"No finalized (audio|media) tracks found"):
             create_playlist_zip("empty_job", empty_dir)
 
     def test_archive_excludes_temp_and_partial_files(self, tmp_path: Path) -> None:

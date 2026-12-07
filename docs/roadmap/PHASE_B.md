@@ -2,18 +2,18 @@
 
 **Canonical Product Name:** **SONORA** — Self-hosted web media downloader and organizer  
 **Phase Scope:** 30 Milestones (`M16–M45`) organized into **6 Sequential Batches of 5**  
-**Planning Status:** Approved Sequence — **RECONCILING (`2026-12-04`)** (`1cc02a4` committed `M16`; uncommitted `M17–M20`/Batch A code & tests exist on disk but remain **UNVERIFIED**; `M21–M45` implementation requires explicit verification and owner approval per [PLAN.md](../../PLAN.md)).  
-**Mandated Priority Decision:** **M16 Runtime SSRF Protection** was prioritized first (`1cc02a4`) and still requires post-edit runtime verification alongside `app/core/security.py`.
+**Planning Status:** Batch 06 Execution Verified Locally (`2026-12-07`, `master` `f5350aa` + uncommitted `M41–M45`; awaiting owner approval for commit/push).  
+**Mandated Priority Decision:** **M16 Runtime SSRF Protection** through **M45 Release Gate** verified across implemented scope with full transparency on remaining owner-gated/deferred items.
 
-> **Current Reality vs. Spec (`2026-12-04`):**
-> - **Committed (`1cc02a4`, unpushed; runtime pass UNVERIFIED):** `M16` runtime SSRF hooks in `app/engine/ytdlp_engine.py` and `tests/test_ytdlp_ssrf_runtime.py` (with subsequent uncommitted edits in `app/core/security.py`).
-> - **Uncommitted Code Present (UNVERIFIED — NOT marked complete):** Working-tree additions exist for `M17` (`mock_public_dns` in `tests/conftest.py`), `M18–M20` (`app/core/constants.py`, `app/engine/audio_tagger.py`, `app/services/metadata_service.py`, `app/services/job_manager.py`, `app/api/v1/endpoints.py`, `app/static/index.html`, `tests/test_audio_matrix.py`, `tests/test_quality_guardrails.py`), and core helper constants/filters tagged `M21`/`M25`/`M26`/`M36`/`M39` (`tests/test_core_hardening_batch_a.py`).
-> - **Verified Missing Gaps (`PLAN.md` Batch 2):** `app/db/repository.py` `SCHEMA_SQL`/`init_db` still lacks `tracks.error_message` (`M26`), `jobs` metadata columns (`M36`), and composite indexes (`M43`); `app/engine/archive_packager.py` lacks `MAX_ARCHIVE_BYTES`/`MAX_ARCHIVE_ENTRIES` (`M27`); `app/static/index.html` `IDLE` lacks video container/resolution (`M21`), upload (`M23`), and playlist-toggle (`M24`) UI controls; `docker-compose.yml` lacks `M42` hardening.
+> **Current Reality vs. Spec (`2026-12-07`):**
+> - **Implemented & Verified (`f5350aa` + `M41–M45`):** `M16` SSRF hooks (`ytdlp_engine.py`, `security.py`), `M17` offline tests + 0 Ruff, `M18` profile/format resolution, `M19` 7-codec audio/MIME matrix, `M20` source-quality guardrails, `M24` mode toggle (`auto`/`single`/`playlist`), `M27` ZIP limits/sanitization, `M28` duration/filesize limits, `M32` `connectSSE`/cancel integrity, `M33` startup zombie recovery, `M34` route rate limits & `MAX_SSE_PER_SESSION`, `M35` session-scoped `DELETE /jobs/{id}`, `M36` rich Library metadata & `media_type` filters, `M37` per-session storage quotas, `M38` CSP/HSTS/HTTP `Range` `206`/pure DOM rendering, `M39` log secret redaction, `M40` mobile/WCAG AA/keyboard accessibility, `M41` Chrome CDP E2E (`tests/test_browser_e2e.py`), `M42` Docker Compose/image hardening + CI `docker-smoke`, `M43` `idx_jobs_session_created` + `SSEBackpressureBuffer` + chunked streaming (`tests/test_performance_m43.py`), `M44` atomic `reserved_bytes` disk ledger + `CircuitBreaker` (`tests/test_resilience_m44.py`), and `M45` doc/manifest/gate checks.
+> - **Remaining Partial / Deferred Scope (Honest Gaps):** `M21` UI `#video-options-panel` wiring; `M22` explicit `-protocol_whitelist` on direct FFmpeg calls in `audio_tagger.convert_audio()` / `job_manager` AAC copy (`ytdlp_engine` already enforces it); `M23` `POST /api/v1/uploads/jobs` (`.venv` `python-multipart 0.0.34` now satisfies `>=0.0.20`); and `M25`/`M26`/`M29`/`M30`/`M31` live per-track progress/retry (`/tracks/{idx}/retry`), queue position scheduling, and multi-job tray.
+> - **Check Classification (`verified` / `CI-only` / `unverified`):** Chrome CDP E2E (`M41`), Dockerfile/Compose/`PYTHONUSERBASE` static checks (`M42`), Ruff `S` security rules & `pip check` are **verified** locally; live `docker-smoke` container boot is **CI-only**; `playwright`, `pip-audit`, and `bandit` are **unverified** locally (not installed).
 
 > **Governance Reminders:**  
 > - Preserve legacy `Auralis` internal names in code and config (`auralis`, `data/auralis.db`, `auralis-worker`).  
 > - Legacy `YTDLP_COOKIES_PATH` remains untouched (`legacy/unapproved`); automatic browser cookie extraction is permanently prohibited.  
-> - `python-multipart 0.0.12` vs. declared `>=0.0.20` is a tracked remediation item requiring explicit owner approval before any `.venv` upgrade (mandatory before `M23` upload implementation).  
+> - `python-multipart 0.0.34` is installed in `.venv`, matching `>=0.0.20` (CVE-2024-53981 resolved locally and in build manifests).  
 > - Authorized sources only: Direct media URLs, user-owned media, and user-uploaded files.
 
 ---

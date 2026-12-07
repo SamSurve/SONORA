@@ -1279,7 +1279,8 @@
   // Render Completed State
   function renderCompletedState(data) {
     setState(States.COMPLETED);
-    elements.completedTitle.textContent = data.title || context.metadata?.title || 'Completed Audio File';
+    elements.completedTitle.textContent =
+      data.title || data.current_title || context.metadata?.title || 'Completed Audio File';
     elements.completedMeta.textContent = `Format: ${context.targetFormat.toUpperCase()} • Status: Ready`;
 
     const downloadUrl = sanitizeDownloadPath(

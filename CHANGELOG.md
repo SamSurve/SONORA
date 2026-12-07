@@ -2,6 +2,27 @@
 
 All notable changes to the SONORA platform are documented in this file.
 
+## [4.13.0-m41-m45] - 2026-12-07
+
+### Batch 06 Completion (M41–M45): Browser E2E, Container Hardening, Scale, Resilience & Release Gate
+- **M41 — Headless Chromium Browser E2E (`tests/test_browser_e2e.py`, `app/main.py`, `app/services/job_manager.py`, `app/api/v1/endpoints.py`, `app/static/js/app.js`):**
+  - Added self-contained headless Chromium CDP E2E test suite running against live Uvicorn with isolated temp DB/dirs and local mocked media handlers across `1280x800` and `360x800` viewports.
+  - Verified zero horizontal overflow, `>=44px` mobile controls, dark/light theme persistence, Escape modal & nav focus restoration, inspect -> edit -> SSE download -> HTTP `200`/`206` Range check -> Library filter/search/details/retry/delete, and playlist XSS safety.
+  - Fixed `settings.DATA_DIR` `AttributeError` in `lifespan()` log path (`settings.TEMP_DIR.parent`), added `JobManager.worker_pool` property + `ensure_worker_pool()`, and included `"title"` in live SSE `event_data` with `renderCompletedState()` fallback.
+  - Note: Built-in Chrome CDP WebSocket client (`websockets`) is used (`playwright` not installed / **unverified**).
+- **M42 — Docker Runtime Hardening (`docker-compose.yml`, `Dockerfile`, `.dockerignore`, `app/engine/ytdlp_engine.py`, `app/main.py`, `.github/workflows/ci.yml`):**
+  - Pinned `user: "1000:1000"` in `docker-compose.yml` alongside `read_only: true`, `/tmp` `tmpfs`, `cap_drop: [ALL]`, `no-new-privileges:true`, and CPU/memory/PID limits.
+  - Added `ENV PYTHONUSERBASE=/home/sonora/.local`, `chmod -R a+rX /home/sonora/.local`, `ENV HOME=/tmp`, `TMPDIR=/tmp`, `XDG_CACHE_HOME=/tmp/.cache`, `/app/data` mode `0750` in `Dockerfile`, expanded `.dockerignore` (excluding root `ffmpeg.exe`, `SONORA-backup/`, `.github/`, `docs/`, `migration/`, `downloads/`), and set `"cachedir": False` in `ytdlp_engine.py`.
+  - Updated `/readyz` to treat shut-down/missing `worker_pool` as unready (`503`) while remaining non-mutating, and added `docker-smoke` job (**CI-only**) in `.github/workflows/ci.yml`.
+- **M43 — Database, SSE & Streaming Performance (`app/db/repository.py`, `app/api/v1/endpoints.py`, `tests/test_performance_m43.py`):**
+  - Added composite index `idx_jobs_session_created ON jobs(session_id, created_at)` in `init_db()` and replaced `LEFT JOIN`/`GROUP BY` with a correlated subquery in `list_jobs_paginated()`, eliminating `SCAN j` and `USE TEMP B-TREE FOR ORDER BY`.
+  - Added bounded `SSEBackpressureBuffer` (`deque(maxlen=...)`, single-flight wakeup) isolating slow SSE consumers without unbounded queue growth, and verified `<=64 KiB` chunk streaming (`_iter_file_range` + `create_playlist_zip`).
+- **M44 — Disk Reservation Ledger & Circuit Breaker (`app/core/constants.py`, `app/db/repository.py`, `app/engine/janitor.py`, `app/services/job_manager.py`, `app/api/v1/endpoints.py`, `tests/test_resilience_m44.py`):**
+  - Added atomic in-memory + DB `reserved_bytes` ledger (`get_total_reserved_bytes()`, `_enforce_global_disk_reservation_locked()`, `list_active_disk_reservations()`) preventing multi-worker TOCTOU disk overcommit, with automatic rollback on completion, failure, cancellation, and startup reconciliation.
+  - Added thread-safe `CircuitBreaker` (`CIRCUIT_BREAKER_THRESHOLD=5`, `CIRCUIT_BREAKER_COOLDOWN_SECONDS=60`, `release_probe()` for non-upstream aborts) emitting `HTTP 503` + `Retry-After` on `/metadata`, `/jobs`, and `/jobs/{id}/retry` on persistent upstream failures while keeping single-job transient retries and client/SSRF validation intact.
+- **M45 — Release Gate & Documentation Synchronization:**
+  - Upgraded `.venv` `python-multipart` (`0.0.12` -> `0.0.34`, matching `>=0.0.20` for CVE-2024-53981), synchronized root docs, roadmaps, `CHANGELOG.md`, and `migration/parts.json` manifest; ran full `pytest`, `ruff`, security, manifest, and preservation checks; classified `docker-smoke` (**CI-only**) and `playwright`/`pip-audit`/`bandit` (**unverified**).
+
 ## [4.0.0-phase6] - 2026-09-28
 
 ### Phase 6: Public Web / Google Search / Production Readiness

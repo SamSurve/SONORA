@@ -32,9 +32,14 @@ RUN groupadd -r -g 1000 sonora && \
 
 # Copy installed Python packages from builder
 COPY --from=builder /root/.local /home/sonora/.local
+RUN chmod -R a+rX /home/sonora/.local
+ENV PYTHONUSERBASE=/home/sonora/.local
 ENV PATH=/home/sonora/.local/bin:$PATH
 ENV PYTHONUNBUFFERED=1
 ENV PYTHONDONTWRITEBYTECODE=1
+ENV HOME=/tmp
+ENV TMPDIR=/tmp
+ENV XDG_CACHE_HOME=/tmp/.cache
 
 # Copy application source code
 COPY --chown=sonora:sonora app/ /app/app/
@@ -42,7 +47,8 @@ COPY --chown=sonora:sonora README.md /app/README.md
 
 # Ensure data directory exists with appropriate permissions
 RUN mkdir -p /app/data/temp /app/data/completed && \
-    chown -R sonora:sonora /app/data
+    chown -R sonora:sonora /app/data && \
+    chmod 750 /app/data
 
 # Switch to unprivileged runtime user
 USER sonora

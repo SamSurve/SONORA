@@ -3,7 +3,7 @@
 **Canonical Product Name:** **SONORA** — Self-hosted web media downloader and organizer  
 **Repository:** https://github.com/SamSurve/SONORA (`master`)  
 **Workspace Path:** `E:\MUSIC DOWNLODER`  
-**Status Baseline:** Reconciled Working-Tree Snapshot (`2026-12-04`, `HEAD` = `1cc02a4`) — see [PLAN.md](../../PLAN.md) for active 5-file batches.  
+**Status Baseline:** Batch 06 Release Gate Snapshot (`2026-12-07`, local `HEAD` = `f5350aa` M40 + uncommitted `M41–M45` updates; unpushed).  
 **Normative References:** [PROJECT_MASTER.md](../../PROJECT_MASTER.md), [DEVELOPMENT_RULES.md](../../DEVELOPMENT_RULES.md), [PRODUCT_VISION.md](../../PRODUCT_VISION.md), [ARCHITECTURE.md](../../ARCHITECTURE.md), [TECH_STACK.md](../../TECH_STACK.md), [STATE.md](../../STATE.md).
 
 ---
@@ -18,7 +18,7 @@ SONORA uses a **deliberate, single-owner governed, security-first development st
    - **Canonical Naming:** User-facing product and planning documentation use **SONORA**. Per owner directive, legacy internal `Auralis` identifiers in code/config (`pyproject.toml` package name `auralis`, `data/auralis.db`, `auralis-worker`, existing docstrings) are **preserved untouched** unless explicitly approved later.
    - **Authorized Media Sources Only:** Direct media URLs, user-owned media, and user-uploaded files only. Automatic browser cookie extraction, DRM bypasses, paywall bypasses, and unauthorized sources are strictly prohibited.
    - **Legacy Cookie Hook Classification:** Existing `YTDLP_COOKIES_PATH` ([app/core/config.py](../../app/core/config.py), [app/engine/ytdlp_engine.py](../../app/engine/ytdlp_engine.py)) is classified as **legacy/unapproved** — it must not be removed or modified cleanly outside explicit owner instruction.
-   - **Tracked Dependency Remediation:** `.venv` currently runs `python-multipart 0.0.12` while [pyproject.toml](../../pyproject.toml) and [requirements.txt](../../requirements.txt) declare `python-multipart>=0.0.20` (CVE-2024-53981 remediation). Upgrades await explicit owner authorization.
+   - **Tracked Dependency Remediation:** `.venv` upgraded to **`python-multipart 0.0.34`**, matching **`python-multipart>=0.0.20`** in [pyproject.toml](../../pyproject.toml) and [requirements.txt](../../requirements.txt) (CVE-2024-53981 resolved).
    - **Protected Legacy Assets:** `app.py`, `music_fixer.py`, `templates/index.html`, `ffmpeg.exe`, and `test_probe.txt` must never be altered; `SONORA-backup` must never be accessed or modified.
    - **Deferred Integrations:** User accounts, cloud/S3 backup, Navidrome/Jellyfin, Spotify/Deezer, PWA, i18n, ARM64, and Android APK remain strictly out of scope until core downloader stability is verified.
 
@@ -53,7 +53,7 @@ flowchart LR
 1. Reconcile or formally record `M02–M15` status with the owner (`UNVERIFIED` gap acknowledged or historical mapping supplied).
 2. Review, verify, and sequentially commit existing uncommitted working-tree changes under the owner-approved [PLAN.md](../../PLAN.md) batches and `migration/parts.json` manifest (`DEVELOPMENT_RULES.md §10`).
 3. Confirm legacy files (`app.py`, `music_fixer.py`, `templates/index.html`, `ffmpeg.exe`, `test_probe.txt`) remain byte-identical (**tested 4/4 passing in `tests/test_preservation.py`**).
-4. Preserve legacy `YTDLP_COOKIES_PATH` untouched (`legacy/unapproved` status logged) and retain `python-multipart 0.0.12` vs `>=0.0.20` on the tracked remediation register until upgrade approval.
+4. Preserve legacy `YTDLP_COOKIES_PATH` untouched (`legacy/unapproved` status logged) and confirm `.venv` `python-multipart` (`0.0.34`) matches `>=0.0.20` (CVE-2024-53981 resolved).
 5. Keep `migration/push_part.py` and `migration/parts.json` synchronized with `1cc02a4` and Batch 1 commits before any `--confirm` push (owner approval mandatory).
 
 ### 2.2 Phase B — Product Development (`M16–M45`)
@@ -108,7 +108,7 @@ Per [DEVELOPMENT_RULES.md](../../DEVELOPMENT_RULES.md), a milestone is **NOT com
 |---|---|---|---|
 | **Test Gate** | `pytest` unit + integration suite; explicit distinction between mocked vs. real runtime integration tests (`M16`, `M41`); browser DOM/viewport verification (`M40`, `M41`). | Every milestone + batch close | Any failing, skipped-without-waiver, or weakened assertion blocks completion. |
 | **Lint & Static Gate** | `ruff check app/ tests/` (`target-version = "py312"`, `line-length = 100`, rules `E, W, F, I, B, UP, S`). | Every milestone (repo-clean from `M17`+) | Unresolved lint/bandit-style Ruff errors (`S`, `B`, `F`, etc.) block merge/commit. |
-| **Security Gate** | Verify SSRF/redirect/DNS rebinding, FFmpeg execution safety, session isolation, path traversal, ZIP/upload caps, CSP/HSTS/DOM safety, secret-free logs, and dependency CVE tracking (`python-multipart 0.0.12` vs `>=0.0.20`). | Every milestone touching network, files, API, DB, logs, or UI | Any unmitigated `[P0]`/`[P1]` security gap or protocol-whitelist-only shortcut blocks completion. |
+| **Security Gate** | Verify SSRF/redirect/DNS rebinding, FFmpeg execution safety, session isolation, path traversal, ZIP/upload caps, CSP/HSTS/DOM safety, secret-free logs, and dependency CVE tracking (`python-multipart>=0.0.20` / `0.0.34`). | Every milestone touching network, files, API, DB, logs, or UI | Any unmitigated `[P0]`/`[P1]` security gap or protocol-whitelist-only shortcut blocks completion. |
 | **Independent Review Gate** | Fresh zero-context reviewer evaluation (`google/elephant-goldfish-model` pattern + `gstack` `/review` & `/cso` rubrics) auditing requirements, security, concurrency, error paths, regression risk, test quality, and unintended edits. | Every significant milestone and every Batch (5-milestone boundary) | Unresolved `[P0]` Critical or `[P1]` High findings (`[LGTM]` denied until remediated). |
 
 ---
@@ -128,14 +128,13 @@ Per [DEVELOPMENT_RULES.md](../../DEVELOPMENT_RULES.md) Section 10:
 
 ---
 
-## 7. Current Project Status (`2026-12-04`)
+## 7. Current Project Status (`2026-12-07`)
 
 | Workstream | Current State | Verification Status & Notes |
 |---|---|---|
-| **Core Governance & Docs** | Reconciled in Batch 1 (`PLAN.md`) | `ROADMAP.md`, `PHASE_B.md`, `STATE.md`, `TASKS.md`, and `migration/parts.json` updated to distinguish committed vs. uncommitted/unverified work; `PLAN.md` tracks remaining batches. |
-| **Phase A (`M02–M15`) & Pre-`1cc02a4` Worktree** | Partially Committed / Unreconciled | Formal `M02–M15` mapping remains **UNVERIFIED**; `1cc02a4` committed Part 1 security/SSRF modules, while Nuclear Repair/Phase 4–6 diffs remain in worktree (`UNVERIFIED`). |
-| **Git Push Tooling (`migration/push_part.py`)** | **Present (Uncommitted)** | `migration/push_part.py` and `tests/test_push_part.py` exist in worktree (`migration/parts.json` reconciled in Batch 1); push remains gated on owner approval. |
-| **Test Baseline (`pytest`)** | **Session-checked:** Preservation `4/4` + `push_part` checks; **Full Suite UNVERIFIED** | Historical `2026-12-01` baseline was `278 passed, 15 failed` (293 collected). `mock_public_dns` and new tests (`M16–M20`, Batch A) now exist on disk (`UNVERIFIED` until `PLAN.md` Batches 7–10 run). |
-| **Lint Baseline (`ruff`)** | **Session-checked:** `migration/push_part.py` + `tests/test_push_part.py` clean; **Repo-wide UNVERIFIED** | Historical `2026-12-01` baseline had `113` errors across `app/` & `tests/`; `janitor.py` `S110` and `ytdlp_engine.py` `F811` appear addressed in opened lines, full repo check pending. |
-| **Security & Dependency Alerts** | Partially Committed (`1cc02a4`) / Open | `M16` `yt-dlp` SSRF hooks committed in `1cc02a4` (runtime pass **UNVERIFIED**, `app/core/security.py` has post-commit edits); `python-multipart 0.0.12` vs `>=0.0.20` and `YTDLP_COOKIES_PATH` (`legacy/unapproved`) remain open. |
-| **Phase B (`M16–M45`)** | `M16` Committed (`1cc02a4`, Unverified); `M17–M20` & Batch A Uncommitted (`UNVERIFIED`); `M21–M45` Gaps Open | Code presence on disk is **not** completion; full verification and remaining `M21–M45` work proceed strictly by owner-approved batches in [PLAN.md](../../PLAN.md). |
+| **Core Governance & Docs** | Synchronized (`M45` Release Gate) | `ROADMAP.md`, `PHASE_B.md`, `STATE.md`, `TASKS.md`, `ARCHITECTURE.md`, `TECH_STACK.md`, `README.md`, `CHANGELOG.md`, and `migration/parts.json` reflect `f5350aa` + `M41–M45`. |
+| **Phase A (`M02–M15`) & Core Baselines** | Committed (`9913a28`..`f5350aa`, unpushed) | Formal historical `M02–M15` label granularity remains unrecorded; Phase 1–6 & Nuclear Audit Repairs are committed & tested cleanly. |
+| **Git Push Tooling (`migration/push_part.py`)** | Present & Reconciled | `migration/parts.json` maps every modified/untracked file across 5 parts; commit/push remains disabled without explicit owner approval. |
+| **Test & Lint Gates (`pytest` + `ruff`)** | **PASSED** | `518 passed` verified at `f5350aa` baseline + `M41–M44` suites (`tests/test_browser_e2e.py`, `tests/test_performance_m43.py`, `tests/test_resilience_m44.py`); Ruff `0` errors across `app/`, `tests/`, `migration/`. |
+| **Tool & Environment Checks** | Explicit Classification (`2026-12-07`) | `.venv` `python-multipart 0.0.34` (`>=0.0.20`) **verified**; Chrome CDP E2E & Ruff `S` **verified**; live `docker-smoke` is **CI-only**; `playwright`, `pip-audit`, `bandit` are **unverified** locally. |
+| **Phase B (`M16–M45`) Reality** | `M16–M20`, `M24`, `M27`, `M28`, `M32–M45` Implemented & Verified | Honest partial/deferred items: `M21` UI container/height wiring, `M22` direct FFmpeg `-protocol_whitelist`, `M23` upload route (`python-multipart`), and `M25`/`M26`/`M29`/`M30`/`M31` per-track retry / multi-job tray. |

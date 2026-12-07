@@ -21,10 +21,21 @@ scratch/
 tmp/
 *.log
 
-# Local Runtime Data
+# Local Runtime Data, Docs, Migrations & Windows Binaries
 data/
+downloads/
+docs/
+migration/
+SONORA-backup/
+.github/
 *.db
 *.sqlite3
+*.md
+!README.md
+ffmpeg.exe
+test_probe.txt
+SONORA_Option_A_Final_Execution_Checklist.txt
+t, hashlib, pathlib, re, subprocess, sys
 
 # OS Files
 .DS_Store

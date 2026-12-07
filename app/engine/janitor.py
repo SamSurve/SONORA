@@ -194,6 +194,17 @@ def get_job_storage_bytes(job_id: str, file_path_str: str | None = None) -> int:
     return total
 
 
+def get_disk_free_bytes(target_path: Path | None = None) -> int | None:
+    """Returns free filesystem bytes on target_path, or None if OS query fails."""
+    check_dir = target_path or settings.COMPLETED_DIR
+    check_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        return int(shutil.disk_usage(check_dir).free)
+    except Exception as e:
+        logger.error("Failed to query disk free bytes on '%s': %s", check_dir, e)
+        return None
+
+
 def check_disk_space(target_path: Path | None = None, min_free_mb: int | None = None) -> bool:
     """Checks if the filesystem hosting media storage has sufficient free space.
 

@@ -33,8 +33,43 @@ jobs:
 
       - name: Run Ruff Linter
         run: |
-          ruff check app/ tests/
+          ruff check app/ tests/ migration/
 
       - name: Run Pytest Test Suite
         run: |
           pytest -v
+
+  docker-smoke:
+    name: Docker Hardened Container Smoke
+    runs-on: ubuntu-latest
+    needs: lint-and-test
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Build Production Docker Image
+        run: docker build -t sonora:ci-smoke .
+
+      - name: Boot Hardened Read-Only Container and Probe Health/Readiness
+        run: |
+          docker volume create sonora-ci-data
+          docker run -d --name sonora-smoke \
+            --user 1000:1000 \
+            --read-only \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges:true \
+            --pids-limit=256 \
+            --tmpfs /tmp:rw,noexec,nosuid,size=512m \
+            -v sonora-ci-data:/app/data \
+            -p 18000:8000 \
+            sonora:ci-smoke
+          trap "docker rm -f sonora-smoke >/dev/null 2>&1 || true; docker volume rm sonora-ci-data >/dev/null 2>&1 || true" EXIT
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:18000/healthz && curl -fsS http://127.0.0.1:18000/readyz; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs sonora-smoke
+          exit 1

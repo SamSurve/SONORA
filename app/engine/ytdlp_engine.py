@@ -714,6 +714,7 @@ def build_ydl_options(
         "ignoreerrors": is_playlist,  # Skip failed tracks in a playlist without aborting whole job
         "quiet": True,
         "no_warnings": True,
+        "cachedir": False,
         "progress_hooks": [_progress_hook],
         "postprocessor_hooks": [_postprocessor_hook],
         "postprocessors": postprocessors,
@@ -834,6 +835,7 @@ def extract_media_info(url: str, is_playlist: bool = False) -> dict[str, Any]:
     opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
+        "cachedir": False,
         "extract_flat": "in_playlist",
         "skip_download": True,
         "playlistend": settings.MAX_PLAYLIST_ITEMS,

@@ -1,25 +1,29 @@
 # SONORA — TASK TRACKER
 
-> **Reconciliation Note (`2026-12-04`):** Historical `[x]` sections below reflect earlier baseline commits (`0ad0510`–`0238f5a`) and have **not** been re-verified against the current post-`1cc02a4` working tree. Current remaining work is tracked in [PLAN.md](PLAN.md) in sequential 5-file batches.
+> **Status Sync (`2026-12-07`, M45 Release Gate):** Synchronized against local `master` (`f5350aa`, M40) plus uncommitted `M41–M45` implementation and verification work.
 
-## Active Work (`PLAN.md` Sequential 5-File Batches)
+## Batch 06 (`M41–M45`) — Release Gate Worktree Status
 
-- [x] **Batch 1 (Reconciled & Committed):** Reconciled `migration/parts.json`, `STATE.md`, `TASKS.md`, `docs/roadmap/ROADMAP.md`, and `docs/roadmap/PHASE_B.md` with commit `1cc02a4` and the current worktree (note: full `M16–M45` test/lint verification remains pending in Batches 4–10).
-- [ ] **Batch 2 (Pending Owner Approval):** Resolve verified schema, packaging (`archive_packager.py`), `IDLE` UI (`index.html`), `docker-compose.yml`, and `.github/workflows/ci.yml` gaps.
-- [ ] **Batch 3 (Pending Owner Approval):** Reconcile `.env.example`, `requirements.txt`, `pyproject.toml`, `ARCHITECTURE.md`, and `SONORA_Option_A_Final_Execution_Checklist.txt` (owner-gated dependency/doc decisions).
-- [ ] **Batches 4–6 (Needs Confirmation):** Inspect unread diffs in `app/` and check `Dockerfile` build/boot status before claiming completion.
-- [ ] **Batches 7–10 (Needs Confirmation):** Execute `pytest` and `ruff` across all modified/new test suites (including `M16`, `M17`, `M18–M20`, Batch A, and Nuclear Repair tests) to establish verified results.
+- [x] **M41 — Real Browser E2E Suite:** Headless Chromium CDP E2E suite (`tests/test_browser_e2e.py`) running against live Uvicorn + mocked local media handlers (`1280x800` & `360x800`), covering layout/touch targets, theme persistence, Escape focus restore, inspect -> edit -> SSE download -> HTTP `200`/`206`, Library CRUD, and XSS protection. (`playwright` package omitted pending owner `.venv` approval.)
+- [x] **M42 — Docker Runtime Hardening:** Pinned `user: "1000:1000"` in `docker-compose.yml` with `read_only: true`, `/tmp` `tmpfs`, `cap_drop: [ALL]`, `no-new-privileges:true`, CPU/mem/PID limits; updated `Dockerfile` (`HOME=/tmp`, `TMPDIR=/tmp`, `XDG_CACHE_HOME=/tmp/.cache`, `chmod 750 /app/data`), `.dockerignore`, `ytdlp_engine` (`cachedir: False`), non-mutating `/readyz`, and CI `docker-smoke` job. (Local Docker daemon unavailable on Windows host.)
+- [x] **M43 — DB, SSE & Streaming Performance:** Added `idx_jobs_session_created`, correlated subquery track counting (`EXPLAIN QUERY PLAN` scan elimination), bounded `SSEBackpressureBuffer` coalescing, and chunk-bounded `Range`/ZIP streaming verification (`tests/test_performance_m43.py`).
+- [x] **M44 — Disk Reservation & Circuit Breakers:** Added atomic in-memory + DB `reserved_bytes` ledger preventing multi-worker TOCTOU disk overcommit, plus `CircuitBreaker` (`CIRCUIT_BREAKER_THRESHOLD=5`, `CIRCUIT_BREAKER_COOLDOWN_SECONDS=60`) returning `503` + `Retry-After` on `/metadata`, `/jobs`, and `/jobs/{id}/retry` (`tests/test_resilience_m44.py`).
+- [x] **M45 — Release Gate & Docs Sync:** Upgraded `.venv` `python-multipart` (`0.0.12` -> `0.0.34`, matching `>=0.0.20`), fixed `Dockerfile` `PYTHONUSERBASE` + `CircuitBreaker.release_probe()` `[P0]` review findings, synchronized docs and `migration/parts.json`, and passed Ruff + full `pytest` + preservation audits.
 
-## Commit `1cc02a4` & Uncommitted Post-Phase-4 Work (Status Breakdown)
+## Honest Tracked Gaps & Check Classification (`verified` / `CI-only` / `unverified`)
 
-- **Committed at `HEAD` (`1cc02a4`, unpushed; runtime tests UNVERIFIED in current session):**
-  - `app/core/session.py`, `app/models/metadata.py`, `app/engine/ytdlp_engine.py` (`M16` runtime SSRF hooks), `tests/test_ytdlp_ssrf_runtime.py`, `tests/test_security.py`, plus initial `app/core/{config,constants,logging,security}.py` updates.
-- **Committed (`3de1eda`..`9913a28`), modified/expanded in working tree (UNVERIFIED on current worktree):**
-  - Phase 4 Sprint 2, Phase 5 Features 1–3, Phase 6 public production readiness, and `M17` `mock_public_dns` test edits.
-- **Uncommitted in working tree (code/docs present on disk — UNVERIFIED):**
-  - Nuclear Repairs `SEC-01`–`LOG-01` remaining working-tree edits, `M18–M20` profile/audio-matrix/guardrail additions, Batch A core hardening helpers & `tests/test_core_hardening_batch_a.py`, `migration/push_part.py`, and repair/roadmap docs.
-- **Tested & Verified in Current Session (`2026-12-04`):**
-  - `tests/test_preservation.py` (`4/4` passed) and `migration/push_part.py` + `tests/test_push_part.py` Ruff/manifest validation (updated in Batch 1).
+- [ ] **Check Classification:** Live Docker boot (`docker-smoke`) is **CI-only** (Dockerfile/Compose/entrypoint static checks are **verified** locally); `playwright`, `pip-audit`, and `bandit` are **unverified** locally (Chrome CDP E2E, Ruff `S` security rules, and `pip check` are **verified**).
+- [ ] **Remaining Unwired Phase B Features (`M21`–`M31` partial scope):**
+  - `M21`: End-to-end UI/API wiring for `#video-options-panel` (`video_container`/`video_resolution`).
+  - `M22`: Explicit `-protocol_whitelist` on direct FFmpeg CLI calls in `audio_tagger.convert_audio()` and `job_manager` AAC copy (`ytdlp_engine` postprocessor args already enforce it).
+  - `M23`: `POST /api/v1/uploads/jobs` & frontend upload handler (`python-multipart 0.0.34` now installed; endpoint implementation deferred).
+  - `M25`/`M26`/`M29`/`M30`/`M31`: Per-track live status updates, `/tracks/{idx}/retry`, `queue_position` / `MAX_QUEUED_JOBS` / `MAX_ACTIVE_JOBS_PER_SESSION` scheduler wiring, and multi-job active queue tray.
+
+## Verified Phase & Milestone History
+
+- [x] **Phase A & Nuclear Audit Repairs (`SEC-01`–`LOG-01`) + Batch A Core Hardening:** Committed across `9913a28`..`f5350aa` (`master`).
+- [x] **Phase B (`M16–M20`, `M24`, `M27`, `M28`, `M32–M40`):** Implemented and verified locally at `f5350aa` (M40 commit).
+- [x] **Preserved Legacy Files (`app.py`, `music_fixer.py`, `templates/index.html`, `ffmpeg.exe`, `test_probe.txt`):** Byte-identical (`tests/test_preservation.py`).
 
 ---
 

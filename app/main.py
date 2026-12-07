@@ -53,7 +53,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         logger.critical(
             "Permission denied while initializing storage directories under '%s'. "
             "Ensure the runtime user (UID 1000) has write access to the mounted volume: %s",
-            settings.DATA_DIR,
+            settings.TEMP_DIR.parent,
             pe,
         )
         raise
@@ -61,8 +61,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Initialize database schema upfront before any background worker or request
     ensure_db_initialized(settings.DB_PATH)
 
-    # Initialize JobManager singleton (runs startup orphan reconciliation)
-    get_job_manager()
+    # Initialize JobManager singleton and ensure worker pool is active across restarts
+    manager = get_job_manager()
+    manager.ensure_worker_pool()
+    manager.reconcile_startup_jobs()
 
     # Start Janitor cleanup background daemon thread
     janitor = JanitorDaemon(interval_seconds=settings.JANITOR_SWEEP_INTERVAL_SECONDS)
@@ -251,9 +253,14 @@ async def readiness_probe() -> JSONResponse:
     # 3. Worker pool check
     try:
         manager = get_job_manager()
-        checks["worker_pool"] = "healthy" if not manager.worker_pool._shutdown else "shutdown"
+        if manager.worker_pool._shutdown:
+            checks["worker_pool"] = "shutdown"
+            is_ready = False
+        else:
+            checks["worker_pool"] = "healthy"
     except Exception:
         checks["worker_pool"] = "unknown"
+        is_ready = False
 
     status_code = 200 if is_ready else 503
     return JSONResponse(

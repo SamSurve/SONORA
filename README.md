@@ -17,7 +17,13 @@ SONORA is a self-hosted music downloader and personal media library built with *
 `Python` · `FastAPI` · `yt-dlp` · `FFmpeg` · `Mutagen` · `SQLite` · `JavaScript` · `Docker`
 
 ### 🚧 Status
-**Actively Developed** — built with a focus on reliability, security, and maintainability.
+**Release Candidate (`M41–M45` Verified Locally)** — M40 (`f5350aa`) plus Batch 06 (`M41–M45`) browser E2E, hardened container configuration, SQLite/SSE/streaming performance, atomic disk-reservation & circuit-breaker resilience, and release-gate checks are implemented cleanly (pending owner approval for final commit/push and tracked `.venv` dependency updates).
+
+### 🧪 Local Verification
+```powershell
+.\.venv\Scripts\ruff.exe check app/ tests/ migration/
+.\.venv\Scripts\python.exe -m pytest -v
+```
 
 ### ⚖️ Disclaimer
 Use SONORA only for media you own or are legally permitted to download. Respect copyright laws and platform terms.

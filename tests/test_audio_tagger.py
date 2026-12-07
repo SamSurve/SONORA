@@ -140,6 +140,7 @@ class TestMetadataAndArtworkTagging:
         """Verifies MED-03: WAV files are tagged via Mutagen WAVE ID3 chunks."""
         mock_wave = MagicMock()
         mock_wave.tags = None
+        mock_wave.add_tags.side_effect = lambda: setattr(mock_wave, "tags", MagicMock())
         mock_wave_cls.return_value = mock_wave
 
         wav_file = tmp_path / "test.wav"

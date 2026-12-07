@@ -48,6 +48,7 @@ from app.db.repository import (
     delete_terminal_jobs_by_ids,
     get_active_job_ids,
     get_job,
+    list_active_disk_reservations,
     list_session_storage_jobs,
     list_terminal_jobs_for_session,
     update_job_status,
@@ -60,6 +61,7 @@ from app.engine.janitor import (
     check_disk_space,
     cleanup_job_completed_dir,
     cleanup_job_temp_dir,
+    get_disk_free_bytes,
     get_job_completed_dir,
     get_job_storage_bytes,
     get_job_temp_dir,
@@ -152,6 +154,135 @@ class JobNotFoundException(Exception):
 
 class JobConflictException(Exception):
     """Raised when an operation conflicts with an active, cancelling, or locked job."""
+
+
+class CircuitBreakerOpenException(Exception):
+    """Raised when the upstream/FFmpeg error circuit breaker is open."""
+
+    def __init__(self, message: str, *, retry_after_seconds: int = 60) -> None:
+        super().__init__(message)
+        self.retry_after_seconds = max(1, int(retry_after_seconds))
+
+
+class CircuitBreaker:
+    """Thread-safe consecutive-failure circuit breaker with half-open probe gating (M44)."""
+
+    def __init__(
+        self,
+        threshold: int = 5,
+        cooldown_seconds: int = 60,
+        threshold_resolver: Callable[[], int] | None = None,
+        cooldown_resolver: Callable[[], int] | None = None,
+        time_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._threshold = threshold
+        self._cooldown_seconds = cooldown_seconds
+        self._threshold_resolver = threshold_resolver
+        self._cooldown_resolver = cooldown_resolver
+        self._time_fn = time_fn
+        self._lock = threading.Lock()
+        self.state = "closed"
+        self.consecutive_failures = 0
+        self._open_until = 0.0
+        self._half_open_in_flight = False
+
+    @property
+    def threshold(self) -> int:
+        if self._threshold_resolver is not None:
+            return int(self._threshold_resolver())
+        return int(self._threshold)
+
+    @property
+    def cooldown_seconds(self) -> int:
+        if self._cooldown_resolver is not None:
+            return int(self._cooldown_resolver())
+        return int(self._cooldown_seconds)
+
+    def before_call(self) -> bool:
+        """Permits execution or raises CircuitBreakerOpenException when open/probing.
+
+        Returns True if this invocation claimed the single half-open probe slot.
+        """
+        if self.threshold <= 0:
+            return False
+        now = self._time_fn()
+        with self._lock:
+            if self.state == "closed":
+                return False
+            if self.state == "open":
+                if now < self._open_until:
+                    retry_after = max(1, math.ceil(self._open_until - now))
+                    raise CircuitBreakerOpenException(
+                        "Upstream media service is temporarily unavailable due to repeated "
+                        f"failures. Please retry in {retry_after} seconds.",
+                        retry_after_seconds=retry_after,
+                    )
+                self.state = "half_open"
+                self._half_open_in_flight = True
+                return True
+            if self.state == "half_open":
+                if self._half_open_in_flight:
+                    retry_after = max(1, self.cooldown_seconds)
+                    raise CircuitBreakerOpenException(
+                        "Upstream media recovery probe is currently in progress. "
+                        "Please retry shortly.",
+                        retry_after_seconds=retry_after,
+                    )
+                self._half_open_in_flight = True
+                return True
+        return False
+
+    def release_probe(self, claimed_probe: bool = True) -> None:
+        """Releases a half-open probe slot aborted before upstream success/failure."""
+        if not claimed_probe:
+            return
+        with self._lock:
+            if self.state == "half_open":
+                self._half_open_in_flight = False
+
+    def record_success(self) -> None:
+        """Resets failure counters and closes the circuit breaker."""
+        with self._lock:
+            self.state = "closed"
+            self.consecutive_failures = 0
+            self._open_until = 0.0
+            self._half_open_in_flight = False
+
+    def record_failure(self) -> None:
+        """Increments failure tracking and opens the circuit when threshold is reached."""
+        thresh = self.threshold
+        if thresh <= 0:
+            return
+        cooldown = max(1, self.cooldown_seconds)
+        now = self._time_fn()
+        with self._lock:
+            was_half_open = self.state == "half_open"
+            self._half_open_in_flight = False
+            if was_half_open:
+                self.state = "open"
+                self._open_until = now + cooldown
+                logger.warning(
+                    "Circuit breaker half-open probe failed; re-opening for %ds.", cooldown
+                )
+                return
+
+            self.consecutive_failures += 1
+            if self.consecutive_failures >= thresh:
+                self.state = "open"
+                self._open_until = now + cooldown
+                logger.warning(
+                    "Circuit breaker tripped OPEN after %d consecutive failures (cooldown=%ds).",
+                    self.consecutive_failures,
+                    cooldown,
+                )
+
+    def reset(self) -> None:
+        """Resets the circuit breaker to clean closed state."""
+        with self._lock:
+            self.state = "closed"
+            self.consecutive_failures = 0
+            self._open_until = 0.0
+            self._half_open_in_flight = False
 
 
 DISK_FULL_ERRNOS = {
@@ -447,16 +578,38 @@ class JobManager:
             window_seconds=60,
             max_requests_resolver=lambda: settings.DOWNLOAD_RATE_LIMIT_PER_MINUTE,
         )
+        self.circuit_breaker = CircuitBreaker(
+            threshold=settings.CIRCUIT_BREAKER_THRESHOLD,
+            cooldown_seconds=settings.CIRCUIT_BREAKER_COOLDOWN_SECONDS,
+            threshold_resolver=lambda: settings.CIRCUIT_BREAKER_THRESHOLD,
+            cooldown_resolver=lambda: settings.CIRCUIT_BREAKER_COOLDOWN_SECONDS,
+        )
         self._sse_connections_by_session: dict[str, int] = {}
         self._sse_lock = threading.Lock()
         self.rate_limiter.link_reset(self.metadata_rate_limiter.reset)
         self.rate_limiter.link_reset(self.download_rate_limiter.reset)
         self.rate_limiter.link_reset(self.sse_rate_limiter.reset)
         self.rate_limiter.link_reset(self.reset_sse_slots)
+        self.rate_limiter.link_reset(self.circuit_breaker.reset)
         logger.info("JobManager initialized with %d worker threads.", self.max_workers)
 
         # Reconcile orphaned active jobs from previous process execution
         self.reconcile_startup_jobs()
+
+    @property
+    def worker_pool(self) -> ThreadPoolExecutor:
+        """Exposes the active ThreadPoolExecutor for health/readiness probes."""
+        return self._executor
+
+    def ensure_worker_pool(self) -> None:
+        """Recreates the worker ThreadPoolExecutor if it was previously shut down."""
+        with self._registry_lock:
+            if getattr(self._executor, "_shutdown", False):
+                self._executor = ThreadPoolExecutor(
+                    max_workers=self.max_workers,
+                    thread_name_prefix="auralis-worker",
+                )
+                logger.info("Re-initialized JobManager worker pool (%d workers).", self.max_workers)
 
     def reset_sse_slots(self) -> None:
         """Clears active per-session SSE stream counters."""
@@ -740,6 +893,67 @@ class JobManager:
                 raise StorageLimitExceededException(msg, is_session_quota=True)
             return used_bytes
 
+    def get_total_reserved_bytes(self, exclude_job_id: str | None = None) -> int:
+        """Computes remaining outstanding disk reservations across active in-memory & DB jobs."""
+        with self._quota_lock:
+            mem_reserves = dict(self._active_estimated_bytes)
+
+        db_rows: list[dict[str, Any]] = []
+        try:
+            with get_db_read() as conn:
+                db_rows = list_active_disk_reservations(conn)
+        except Exception as exc:
+            logger.debug("Skipping DB reservation query during disk check: %s", exc)
+
+        combined: dict[str, tuple[int, str | None]] = {}
+        for row in db_rows:
+            jid = str(row["id"])
+            if exclude_job_id and jid == exclude_job_id:
+                continue
+            r_bytes = int(row.get("reserved_bytes") or 0)
+            if r_bytes > 0:
+                combined[jid] = (r_bytes, row.get("file_path"))
+
+        for jid, mem_bytes in mem_reserves.items():
+            if exclude_job_id and jid == exclude_job_id:
+                continue
+            if mem_bytes > 0:
+                prev_bytes, prev_path = combined.get(jid, (0, None))
+                combined[jid] = (max(prev_bytes, mem_bytes), prev_path)
+
+        total_outstanding = 0
+        for jid, (reserved, fpath) in combined.items():
+            already_on_disk = get_job_storage_bytes(jid, file_path_str=fpath)
+            total_outstanding += max(0, reserved - already_on_disk)
+        return total_outstanding
+
+    def _enforce_global_disk_reservation_locked(
+        self, need_bytes: int = 0, exclude_job_id: str | None = None
+    ) -> None:
+        """Enforces global free disk floor plus active multi-worker byte reservations (M44)."""
+        if not check_disk_space():
+            msg = (
+                f"Storage threshold breached. "
+                f"Minimum {settings.DISK_FREE_THRESHOLD_MB} MB required."
+            )
+            raise StorageLimitExceededException(msg)
+
+        free_bytes = get_disk_free_bytes()
+        if free_bytes is None:
+            return
+
+        threshold_bytes = max(0, int(settings.DISK_FREE_THRESHOLD_MB)) * 1024 * 1024
+        outstanding_reserved = self.get_total_reserved_bytes(exclude_job_id=exclude_job_id)
+        if (need_bytes > 0 or outstanding_reserved > 0) and (
+            free_bytes - outstanding_reserved - need_bytes < threshold_bytes
+        ):
+            msg = (
+                f"Storage threshold breached with active reservations "
+                f"({_format_storage_bytes(outstanding_reserved)} reserved, "
+                f"minimum {settings.DISK_FREE_THRESHOLD_MB} MB free required)."
+            )
+            raise StorageLimitExceededException(msg)
+
     def submit_job(
         self,
         url: str,
@@ -811,6 +1025,9 @@ class JobManager:
         # Step 1: Strict URL & SSRF Validation (Inherits Phase 1 security)
         validate_url(url, resolve_dns=True)
 
+        # Reject early when upstream/FFmpeg circuit breaker is open (M44)
+        claimed_probe = self.circuit_breaker.before_call()
+
         job_id = str(uuid.uuid4())
         expires_at = datetime.now(UTC) + timedelta(minutes=settings.JOB_TTL_MINUTES)
 
@@ -839,38 +1056,38 @@ class JobManager:
         )
 
         # Step 2 & 3: Enforce global disk + per-session quota and persist initial SQLite row
-        with self._quota_lock:
-            if not check_disk_space():
-                msg = (
-                    f"Storage threshold breached. "
-                    f"Minimum {settings.DISK_FREE_THRESHOLD_MB} MB required."
-                )
-                raise StorageLimitExceededException(msg)
+        try:
+            with self._quota_lock:
+                self._enforce_global_disk_reservation_locked(need_bytes=normalized_estimate or 0)
 
-            self.enforce_session_storage_quota(
-                session_id=session_id,
-                estimated_bytes=normalized_estimate,
-            )
-
-            with get_db_write() as conn:
-                create_job(
-                    conn=conn,
-                    job_id=job_id,
-                    url=url,
-                    target_format=format_str,
-                    quality=quality_str,
-                    profile=resolved_profile_str,
-                    is_playlist=is_playlist,
-                    title=initial_title,
-                    expires_at=expires_at,
+                self.enforce_session_storage_quota(
                     session_id=session_id,
-                    artist=initial_artist,
-                    album=initial_album,
-                    duration_seconds=initial_duration,
-                    media_type=initial_media_type,
+                    estimated_bytes=normalized_estimate,
                 )
-            if session_id and normalized_estimate and normalized_estimate > 0:
-                self._active_estimated_bytes[job_id] = normalized_estimate
+
+                with get_db_write() as conn:
+                    create_job(
+                        conn=conn,
+                        job_id=job_id,
+                        url=url,
+                        target_format=format_str,
+                        quality=quality_str,
+                        profile=resolved_profile_str,
+                        is_playlist=is_playlist,
+                        title=initial_title,
+                        expires_at=expires_at,
+                        session_id=session_id,
+                        artist=initial_artist,
+                        album=initial_album,
+                        duration_seconds=initial_duration,
+                        media_type=initial_media_type,
+                        reserved_bytes=normalized_estimate or 0,
+                    )
+                if normalized_estimate and normalized_estimate > 0:
+                    self._active_estimated_bytes[job_id] = normalized_estimate
+        except Exception:
+            self.circuit_breaker.release_probe(claimed_probe)
+            raise
 
         try:
             # Save any provided custom artwork into isolated scratchpad
@@ -927,13 +1144,26 @@ class JobManager:
                 initial_album=initial_album,
                 initial_duration=initial_duration,
                 session_id=session_id,
+                cb_probe_claimed=claimed_probe,
+                cb_admitted=True,
             )
             context.future = future
         except Exception:
+            self.circuit_breaker.release_probe(claimed_probe)
             with self._quota_lock:
                 self._active_estimated_bytes.pop(job_id, None)
             with self._registry_lock:
                 self._active_jobs.pop(job_id, None)
+            try:
+                with get_db_write() as conn:
+                    update_job_status(
+                        conn,
+                        job_id=job_id,
+                        status=JobStatus.FAILED.value,
+                        error_message="Job submission failed prior to execution.",
+                    )
+            except Exception as rollback_err:
+                logger.debug("Failed to roll back failed submission '%s': %s", job_id, rollback_err)
             raise
 
         logger.info(
@@ -978,14 +1208,16 @@ class JobManager:
         logger.info("Signaling cancellation for job '%s'.", job_id)
         context.cancel_event.set()
 
-        # Update DB status
-        with get_db_write() as conn:
-            update_job_status(
-                conn,
-                job_id=job_id,
-                status=JobStatus.CANCELLED.value,
-                error_message="Job was cancelled by user.",
-            )
+        # Release reservation and update DB status atomically
+        with self._quota_lock:
+            self._active_estimated_bytes.pop(job_id, None)
+            with get_db_write() as conn:
+                update_job_status(
+                    conn,
+                    job_id=job_id,
+                    status=JobStatus.CANCELLED.value,
+                    error_message="Job was cancelled by user.",
+                )
 
         # Note: We do NOT perform immediate rmtree here while worker thread holds open file handles.
         # Worker thread will exit cooperatively via DownloadCancelledException and clean up.
@@ -1050,10 +1282,14 @@ class JobManager:
         initial_album: str | None = None,
         initial_duration: int | None = None,
         session_id: str | None = None,
+        cb_probe_claimed: bool = False,
+        cb_admitted: bool = False,
     ) -> None:
         """Worker wrapper implementing bounded retries with exponential backoff."""
         max_retries = 3
         backoff_base_sec = settings.RETRY_BACKOFF_BASE_SECONDS
+        probe_held = cb_probe_claimed
+        cb_outcome_recorded = False
 
         token = None
         if context.request_id:
@@ -1069,6 +1305,18 @@ class JobManager:
                         job_id, JobStatus.CANCELLED, "Job was cancelled by user."
                     )
                     return
+
+                if not (attempt == 1 and cb_admitted) and not probe_held:
+                    try:
+                        if self.circuit_breaker.before_call():
+                            probe_held = True
+                    except CircuitBreakerOpenException as cb_err:
+                        logger.warning(
+                            "Aborting worker retry loop for job '%s' due to open circuit breaker.",
+                            job_id,
+                        )
+                        self._record_final_state(job_id, JobStatus.FAILED, str(cb_err))
+                        return
 
                 try:
                     self._execute_job_pipeline(
@@ -1091,6 +1339,8 @@ class JobManager:
                         session_id=session_id,
                     )
                     # Succeeded
+                    self.circuit_breaker.record_success()
+                    cb_outcome_recorded = True
                     return
 
                 except DownloadCancelledException:
@@ -1150,6 +1400,8 @@ class JobManager:
                         exc_info=True,
                     )
                     if attempt == max_retries:
+                        self.circuit_breaker.record_failure()
+                        cb_outcome_recorded = True
                         logger.error(
                             "Job '%s' exhausted all %d retry attempts.", job_id, max_retries
                         )
@@ -1173,6 +1425,8 @@ class JobManager:
                         )
                         return
         finally:
+            if not cb_outcome_recorded:
+                self.circuit_breaker.release_probe(probe_held)
             if token is not None:
                 reset_request_id(token)
 
@@ -1546,18 +1800,19 @@ class JobManager:
             final_duration_seconds = initial_duration
 
         with self._quota_lock:
-            if session_id:
-                try:
+            try:
+                self._enforce_global_disk_reservation_locked(need_bytes=0, exclude_job_id=job_id)
+                if session_id:
                     self.enforce_session_storage_quota(
                         session_id=session_id,
                         estimated_bytes=total_size,
                         exclude_job_id=job_id,
                         include_active_disk=False,
                     )
-                except StorageLimitExceededException:
-                    self._active_estimated_bytes.pop(job_id, None)
-                    cleanup_job_completed_dir(job_id)
-                    raise
+            except StorageLimitExceededException:
+                self._active_estimated_bytes.pop(job_id, None)
+                cleanup_job_completed_dir(job_id)
+                raise
 
             with get_db_write() as conn:
                 update_job_status(

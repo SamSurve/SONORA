@@ -140,6 +140,9 @@ def test_repository_list_jobs_paginated() -> None:
 
 def test_api_list_jobs_endpoint(client: TestClient) -> None:
     """Tests GET /api/v1/jobs endpoint pagination and search filters."""
+    # Establish client session
+    client.get("/")
+    session_id = client.cookies.get(settings.SESSION_COOKIE_NAME)
     job_id = f"test-api-{uuid.uuid4().hex[:8]}"
 
     with get_db_write() as conn:
@@ -151,6 +154,7 @@ def test_api_list_jobs_endpoint(client: TestClient) -> None:
             quality="320",
             title="Unique List Test Media",
             profile=DownloadProfile.STANDARD.value,
+            session_id=session_id,
         )
         update_job_status(conn, job_id, status=JobStatus.COMPLETED.value)
 
@@ -170,6 +174,8 @@ def test_api_list_jobs_endpoint(client: TestClient) -> None:
 
 def test_api_job_status_and_file_availability(client: TestClient, tmp_path: Path) -> None:
     """Tests GET /api/v1/jobs/{job_id} and storage file availability detection."""
+    client.get("/")
+    session_id = client.cookies.get(settings.SESSION_COOKIE_NAME)
     job_id = f"test-avail-{uuid.uuid4().hex[:8]}"
     test_audio_file = settings.COMPLETED_DIR / f"{job_id}.mp3"
     test_audio_file.write_bytes(b"dummy audio data")
@@ -184,6 +190,7 @@ def test_api_job_status_and_file_availability(client: TestClient, tmp_path: Path
                 quality="320",
                 title="Availability Verification Track",
                 profile=DownloadProfile.STANDARD.value,
+                session_id=session_id,
             )
             update_job_status(
                 conn,
@@ -214,8 +221,10 @@ def test_api_job_status_and_file_availability(client: TestClient, tmp_path: Path
             test_audio_file.unlink()
 
 
-def test_api_retry_job_execution(client: TestClient) -> None:
+def test_api_retry_job_execution(client: TestClient, mock_public_dns) -> None:
     """Tests POST /api/v1/jobs/{job_id}/retry endpoint functionality and guardrails."""
+    client.get("/")
+    session_id = client.cookies.get(settings.SESSION_COOKIE_NAME)
     job_id = f"test-retry-{uuid.uuid4().hex[:8]}"
 
     with get_db_write() as conn:
@@ -227,6 +236,7 @@ def test_api_retry_job_execution(client: TestClient) -> None:
             quality="auto",
             title="Retry Source Media",
             profile=DownloadProfile.AUDIOPHILE.value,
+            session_id=session_id,
         )
         update_job_status(conn, job_id, status=JobStatus.FAILED.value)
 
@@ -243,6 +253,7 @@ def test_api_retry_job_execution(client: TestClient) -> None:
             url="https://youtube.com/watch?v=active_test",
             target_format="mp3_320",
             quality="320",
+            session_id=session_id,
         )
         update_job_status(conn, active_job_id, status=JobStatus.DOWNLOADING.value)
 
@@ -250,15 +261,20 @@ def test_api_retry_job_execution(client: TestClient) -> None:
     assert active_res.status_code == 400
 
     # 3. Successful retry of failed job
-    with patch("app.services.job_manager.job_manager.worker_pool.submit") as mock_submit:
+    with patch("app.services.job_manager.job_manager._executor.submit") as mock_submit:
         res = client.post(f"/api/v1/jobs/{job_id}/retry")
         assert res.status_code == 200
-        new_job_data = res.json()["data"]
+        new_job_id = res.json()["data"]["id"]
+        assert new_job_id != job_id
+        assert mock_submit.called
+
+        # Query newly queued job to verify profile, format, and URL
+        status_res = client.get(f"/api/v1/jobs/{new_job_id}")
+        assert status_res.status_code == 200
+        new_job_data = status_res.json()["data"]
         assert new_job_data["url"] == "https://youtube.com/watch?v=retry_test_url"
         assert new_job_data["profile"] == DownloadProfile.AUDIOPHILE.value
-        assert new_job_data["format"] == "flac_auto"
-        assert new_job_data["id"] != job_id
-        assert mock_submit.called
+        assert new_job_data["format"] == "flac"
 
 
 def test_frontend_library_elements(client: TestClient) -> None:

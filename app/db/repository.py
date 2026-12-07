@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     album TEXT,
     duration_seconds INTEGER,
     media_type TEXT,
+    reserved_bytes INTEGER NOT NULL DEFAULT 0,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     completed_at TIMESTAMP,
     expires_at TIMESTAMP
@@ -108,6 +109,10 @@ def init_db(conn: sqlite3.Connection) -> None:
             WHERE media_type IS NULL;
             """
         )
+    if "reserved_bytes" not in job_columns:
+        conn.execute(
+            "ALTER TABLE jobs ADD COLUMN reserved_bytes INTEGER NOT NULL DEFAULT 0;"
+        )
 
     # Check for missing columns on tracks in existing databases and migrate idempotently
     track_cursor = conn.execute("PRAGMA table_info(tracks);")
@@ -120,6 +125,10 @@ def init_db(conn: sqlite3.Connection) -> None:
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_tracks_job_track ON tracks(job_id, track_index);"
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_session_id ON jobs(session_id);")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_jobs_session_created "
+        "ON jobs(session_id, created_at);"
+    )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_jobs_session_status_created "
         "ON jobs(session_id, status, created_at);"
@@ -144,6 +153,7 @@ def create_job(
     album: str | None = None,
     duration_seconds: int | None = None,
     media_type: str | None = None,
+    reserved_bytes: int = 0,
 ) -> dict[str, Any]:
     """Inserts a new job record with session ownership."""
     now = datetime.now(UTC).isoformat()
@@ -151,6 +161,11 @@ def create_job(
     playlist_int = 1 if is_playlist else 0
     resolved_artist = artist.strip() or None if isinstance(artist, str) else artist
     resolved_album = album.strip() or None if isinstance(album, str) else album
+    resolved_reserved = (
+        max(0, int(reserved_bytes))
+        if isinstance(reserved_bytes, int) and not isinstance(reserved_bytes, bool)
+        else 0
+    )
     resolved_media_type = (
         media_type.strip().lower()
         if isinstance(media_type, str) and media_type.strip()
@@ -165,9 +180,9 @@ def create_job(
     INSERT INTO jobs (
         id, url, title, format, quality, profile, is_playlist,
         status, progress, session_id, artist, album, duration_seconds,
-        media_type, created_at, expires_at
+        media_type, reserved_bytes, created_at, expires_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?, ?, ?, ?, ?, ?)
     """
     conn.execute(
         query,
@@ -184,6 +199,7 @@ def create_job(
             resolved_album,
             duration_seconds,
             resolved_media_type,
+            resolved_reserved,
             now,
             expires_str,
         ),
@@ -265,6 +281,8 @@ def update_job_status(
     if status == "completed":
         fields.append("completed_at = ?")
         params.append(datetime.now(UTC).isoformat())
+    if status in TERMINAL_JOB_STATUSES:
+        fields.append("reserved_bytes = 0")
 
     params.append(job_id)
     query = f"UPDATE jobs SET {', '.join(fields)} WHERE id = ?"  # noqa: S608
@@ -346,6 +364,19 @@ def get_active_job_ids(conn: sqlite3.Connection) -> set[str]:
     return {row[0] for row in cursor.fetchall()}
 
 
+def list_active_disk_reservations(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Lists active jobs with non-zero disk byte reservations (M44)."""
+    cursor = conn.execute(
+        """
+        SELECT id, reserved_bytes, file_path
+        FROM jobs
+        WHERE status IN ('queued', 'fetching_metadata', 'downloading', 'converting', 'tagging')
+          AND reserved_bytes > 0
+        """
+    )
+    return [dict(row) for row in cursor.fetchall()]
+
+
 def mark_job_expired(conn: sqlite3.Connection, job_id: str) -> bool:
     """Marks a job as expired after storage cleanup."""
     query = "UPDATE jobs SET status = 'expired', file_path = NULL WHERE id = ?"
@@ -360,6 +391,81 @@ def list_jobs(conn: sqlite3.Connection, limit: int = 50, offset: int = 0) -> lis
     return [dict(row) for row in cursor.fetchall()]
 
 
+def _build_paginated_library_where(
+    status: str | None = None,
+    profile: str | None = None,
+    search_query: str | None = None,
+    session_id: str | None = None,
+    media_type: str | None = None,
+) -> tuple[str, tuple[Any, ...]]:
+    """Builds compile-time constant parameterized WHERE predicates for index-friendly queries."""
+    status_val = status.strip() if status and status.strip() else None
+    profile_val = profile.strip() if profile and profile.strip() else None
+    media_type_val = media_type.strip().lower() if media_type and media_type.strip() else None
+    cleaned_search = search_query.strip() if search_query and search_query.strip() else ""
+    query_pattern = f"%{escape_like_pattern(cleaned_search)}%" if cleaned_search else None
+
+    clauses: list[str] = []
+    params: list[Any] = []
+    if session_id is not None:
+        clauses.append("j.session_id = ?")
+        params.append(session_id)
+    if status_val is not None:
+        clauses.append("j.status = ?")
+        params.append(status_val)
+    if profile_val is not None:
+        clauses.append("j.profile = ?")
+        params.append(profile_val)
+    if media_type_val is not None:
+        clauses.append("j.media_type = ?")
+        params.append(media_type_val)
+    if query_pattern is not None:
+        clauses.append(
+            "("
+            "j.title LIKE ? ESCAPE '\\' "
+            "OR j.url LIKE ? ESCAPE '\\' "
+            "OR j.id LIKE ? ESCAPE '\\' "
+            "OR j.artist LIKE ? ESCAPE '\\' "
+            "OR j.album LIKE ? ESCAPE '\\'"
+            ")"
+        )
+        params.extend([query_pattern] * 5)
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    return where_sql, tuple(params)
+
+
+def _build_paginated_library_query(
+    limit: int = 20,
+    offset: int = 0,
+    status: str | None = None,
+    profile: str | None = None,
+    search_query: str | None = None,
+    session_id: str | None = None,
+    media_type: str | None = None,
+) -> tuple[str, tuple[Any, ...]]:
+    """Builds the index-backed paginated jobs query with correlated track count."""
+    where_sql, filter_params = _build_paginated_library_where(
+        status=status,
+        profile=profile,
+        search_query=search_query,
+        session_id=session_id,
+        media_type=media_type,
+    )
+    _select_prefix = (
+        "SELECT "
+        "j.id, j.url, j.title, j.format, j.quality, j.profile, j.is_playlist, "
+        "j.status, j.progress, j.speed, j.eta, j.file_path, j.file_size, "
+        "j.error_message, j.artist, j.album, j.duration_seconds, j.media_type, "
+        "j.created_at, j.completed_at, j.expires_at, "
+        "(SELECT COUNT(*) FROM tracks t WHERE t.job_id = j.id) AS track_count "
+        "FROM jobs j"
+    )
+    # Clauses inside where_sql are strictly compile-time literal column predicates above.
+    data_sql = f"{_select_prefix} {where_sql} ORDER BY j.created_at DESC LIMIT ? OFFSET ?"  # noqa: S608
+    return data_sql, (*filter_params, limit, offset)
+
+
 def list_jobs_paginated(
     conn: sqlite3.Connection,
     limit: int = 20,
@@ -371,93 +477,27 @@ def list_jobs_paginated(
     media_type: str | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Lists jobs with pagination, status/profile/media_type filtering, search, and session."""
-    status_val = status.strip() if status and status.strip() else None
-    profile_val = profile.strip() if profile and profile.strip() else None
-    media_type_val = media_type.strip().lower() if media_type and media_type.strip() else None
-    cleaned_search = search_query.strip() if search_query and search_query.strip() else ""
-    query_pattern = f"%{escape_like_pattern(cleaned_search)}%" if cleaned_search else None
-
-    filter_params: tuple[Any, ...] = (
-        session_id,
-        session_id,
-        status_val,
-        status_val,
-        profile_val,
-        profile_val,
-        media_type_val,
-        media_type_val,
-        query_pattern,
-        query_pattern,
-        query_pattern,
-        query_pattern,
-        query_pattern,
-        query_pattern,
+    where_sql, filter_params = _build_paginated_library_where(
+        status=status,
+        profile=profile,
+        search_query=search_query,
+        session_id=session_id,
+        media_type=media_type,
     )
-
-    # Static parameterized SQL predicates (no dynamic SQL fragment formatting)
-    count_sql = """
-    SELECT COUNT(*) FROM jobs j
-    WHERE (? IS NULL OR j.session_id = ?)
-      AND (? IS NULL OR j.status = ?)
-      AND (? IS NULL OR j.profile = ?)
-      AND (? IS NULL OR j.media_type = ?)
-      AND (
-          ? IS NULL
-          OR j.title LIKE ? ESCAPE '\\'
-          OR j.url LIKE ? ESCAPE '\\'
-          OR j.id LIKE ? ESCAPE '\\'
-          OR j.artist LIKE ? ESCAPE '\\'
-          OR j.album LIKE ? ESCAPE '\\'
-      )
-    """
+    # Clauses inside where_sql are strictly compile-time literal column predicates above.
+    count_sql = f"SELECT COUNT(*) FROM jobs j {where_sql}"  # noqa: S608
     count_cursor = conn.execute(count_sql, filter_params)
-    total_count = count_cursor.fetchone()[0]
+    total_count = int(count_cursor.fetchone()[0])
 
-    # Select page records with aggregated track_count
-    data_sql = """
-    SELECT
-        j.id,
-        j.url,
-        j.title,
-        j.format,
-        j.quality,
-        j.profile,
-        j.is_playlist,
-        j.status,
-        j.progress,
-        j.speed,
-        j.eta,
-        j.file_path,
-        j.file_size,
-        j.error_message,
-        j.artist,
-        j.album,
-        j.duration_seconds,
-        j.media_type,
-        j.created_at,
-        j.completed_at,
-        j.expires_at,
-        COUNT(t.id) AS track_count
-    FROM jobs j
-    LEFT JOIN tracks t ON j.id = t.job_id
-    WHERE (? IS NULL OR j.session_id = ?)
-      AND (? IS NULL OR j.status = ?)
-      AND (? IS NULL OR j.profile = ?)
-      AND (? IS NULL OR j.media_type = ?)
-      AND (
-          ? IS NULL
-          OR j.title LIKE ? ESCAPE '\\'
-          OR j.url LIKE ? ESCAPE '\\'
-          OR j.id LIKE ? ESCAPE '\\'
-          OR j.artist LIKE ? ESCAPE '\\'
-          OR j.album LIKE ? ESCAPE '\\'
-      )
-    GROUP BY j.id
-    ORDER BY j.created_at DESC
-    LIMIT ? OFFSET ?
-    """
-    data_params = (*filter_params, limit, offset)
-
+    data_sql, data_params = _build_paginated_library_query(
+        limit=limit,
+        offset=offset,
+        status=status,
+        profile=profile,
+        search_query=search_query,
+        session_id=session_id,
+        media_type=media_type,
+    )
     cursor = conn.execute(data_sql, data_params)
     rows = [dict(r) for r in cursor.fetchall()]
     return rows, total_count
