@@ -1727,8 +1727,16 @@ class JobManager:
             if token is not None:
                 reset_request_id(token)
 
-    def cancel_job(self, job_id: str) -> bool:
+    def cancel_job(self, job_id: str, session_id: str | None = None) -> bool:
         """Cooperatively signals an active job to cancel and updates its state atomically."""
+        if session_id is not None:
+            if not isinstance(session_id, str) or not session_id.strip():
+                return False
+            with get_db_read() as conn:
+                owned = get_job(conn, job_id, session_id=session_id)
+            if not owned:
+                return False
+
         self._dequeue_job_order(job_id)
         with self._registry_lock:
             context = self._active_jobs.get(job_id)
@@ -1738,7 +1746,7 @@ class JobManager:
             has_valid_artifact = False
             with self._quota_lock:
                 with get_db_write() as conn:
-                    job = get_job(conn, job_id)
+                    job = get_job(conn, job_id, session_id=session_id)
                     if job and job["status"] in ACTIVE_JOB_STATUSES:
                         has_valid_artifact = self._has_valid_completed_artifact(
                             job.get("file_path")
@@ -1764,15 +1772,14 @@ class JobManager:
                 return True
             return False
 
-        logger.info("Signaling cancellation for job '%s'.", job_id)
-        context.cancel_event.set()
-
         # Release reservation and update DB status atomically if job has not already finished
         transitioned = False
         with self._quota_lock:
             with get_db_write() as conn:
-                current_job = get_job(conn, job_id)
+                current_job = get_job(conn, job_id, session_id=session_id)
                 if current_job and current_job["status"] in ACTIVE_JOB_STATUSES:
+                    logger.info("Signaling cancellation for job '%s'.", job_id)
+                    context.cancel_event.set()
                     self._active_estimated_bytes.pop(job_id, None)
                     fail_unfinished_tracks_for_job(
                         conn,
@@ -2734,6 +2741,8 @@ class JobManager:
         self, job_id: str, session_id: str | None = None
     ) -> dict[str, Any] | None:
         """Retrieves job status from SQLite, optionally checking session ownership."""
+        if session_id is not None and (not isinstance(session_id, str) or not session_id.strip()):
+            return None
         with get_db_read() as conn:
             return get_job(conn, job_id, session_id=session_id)
 
@@ -2745,8 +2754,15 @@ class JobManager:
         request_id: str | None = None,
     ) -> dict[str, Any]:
         """Retries a single failed track in an existing playlist job safely and atomically."""
-        if not session_id:
+        if not isinstance(session_id, str) or not session_id.strip():
             raise JobNotFoundException("Job not found")
+
+        # Verify ownership BEFORE probing in-memory active state to prevent cross-session disclosure
+        with get_db_read() as conn:
+            job = get_job(conn, job_id, session_id=session_id)
+            if not job:
+                raise JobNotFoundException("Job not found")
+            tracks = get_tracks_for_job(conn, job_id, session_id=session_id)
 
         context = JobContext(job_id, request_id=request_id)
         with self._registry_lock:
@@ -2764,12 +2780,6 @@ class JobManager:
         prior_retry_count = 0
 
         try:
-            with get_db_read() as conn:
-                job = get_job(conn, job_id, session_id=session_id)
-                if not job:
-                    raise JobNotFoundException("Job not found")
-                tracks = get_tracks_for_job(conn, job_id)
-
             if job.get("status") in ACTIVE_JOB_STATUSES:
                 raise JobConflictException(
                     "Cannot retry an individual track while the job is currently active."

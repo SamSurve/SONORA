@@ -73,6 +73,14 @@ CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_expires_at ON jobs(expires_at);
 CREATE INDEX IF NOT EXISTS idx_tracks_job_id ON tracks(job_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_tracks_job_track ON tracks(job_id, track_index);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
 """
 
 
@@ -223,14 +231,58 @@ def get_job(
 ) -> dict[str, Any] | None:
     """Retrieves a single job by its UUID, optionally verified against owner session_id."""
     if session_id is not None:
+        if not isinstance(session_id, str) or not session_id.strip():
+            return None
         cursor = conn.execute(
             "SELECT * FROM jobs WHERE id = ? AND session_id = ?",
-            (job_id, session_id),
+            (job_id, session_id.strip()),
         )
     else:
         cursor = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,))
     row = cursor.fetchone()
     return dict(row) if row else None
+
+
+def get_session_record(conn: sqlite3.Connection, session_id: str) -> dict[str, Any] | None:
+    """Retrieves a persisted anonymous session record if present."""
+    if not isinstance(session_id, str) or not session_id.strip():
+        return None
+    row = conn.execute(
+        "SELECT session_id, created_at, last_seen_at, expires_at "
+        "FROM sessions WHERE session_id = ?",
+        (session_id.strip(),),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def upsert_session_record(
+    conn: sqlite3.Connection,
+    session_id: str,
+    created_at: datetime,
+    last_seen_at: datetime,
+    expires_at: datetime,
+) -> None:
+    """Inserts or refreshes a session's last_seen_at timestamp without extending expiry."""
+    conn.execute(
+        """
+        INSERT INTO sessions (session_id, created_at, last_seen_at, expires_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(session_id) DO UPDATE SET
+            last_seen_at = excluded.last_seen_at
+        """,
+        (
+            session_id,
+            created_at.isoformat(),
+            last_seen_at.isoformat(),
+            expires_at.isoformat(),
+        ),
+    )
+
+
+def delete_session_record(conn: sqlite3.Connection, session_id: str) -> bool:
+    """Removes an expired or invalidated session record."""
+    cursor = conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
+    return (cursor.rowcount or 0) > 0
 
 
 def update_job_status(
@@ -328,11 +380,29 @@ def add_track_to_job(
     return cursor.lastrowid or 0
 
 
-def get_tracks_for_job(conn: sqlite3.Connection, job_id: str) -> list[dict[str, Any]]:
-    """Retrieves all tracks for a job ordered by track_index."""
-    cursor = conn.execute(
-        "SELECT * FROM tracks WHERE job_id = ? ORDER BY track_index ASC", (job_id,)
-    )
+def get_tracks_for_job(
+    conn: sqlite3.Connection,
+    job_id: str,
+    session_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Retrieves all tracks for a job ordered by track_index, optionally scoped by session."""
+    if session_id is not None:
+        if not isinstance(session_id, str) or not session_id.strip():
+            return []
+        cursor = conn.execute(
+            """
+            SELECT t.*
+            FROM tracks t
+            INNER JOIN jobs j ON j.id = t.job_id
+            WHERE t.job_id = ? AND j.session_id = ?
+            ORDER BY t.track_index ASC
+            """,
+            (job_id, session_id.strip()),
+        )
+    else:
+        cursor = conn.execute(
+            "SELECT * FROM tracks WHERE job_id = ? ORDER BY track_index ASC", (job_id,)
+        )
     return [dict(row) for row in cursor.fetchall()]
 
 
@@ -507,8 +577,9 @@ def _build_paginated_library_where(
     clauses: list[str] = []
     params: list[Any] = []
     if session_id is not None:
+        clean_sid = session_id.strip() if isinstance(session_id, str) else ""
         clauses.append("j.session_id = ?")
-        params.append(session_id)
+        params.append(clean_sid)
     if status_val is not None:
         clauses.append("j.status = ?")
         params.append(status_val)

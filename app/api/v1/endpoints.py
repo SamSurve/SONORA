@@ -12,6 +12,7 @@ import threading
 import uuid
 from collections import deque
 from collections.abc import AsyncGenerator, Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import quote
@@ -53,6 +54,7 @@ from app.core.security import (
 from app.core.session import get_or_create_session_id
 from app.db.database import get_db_read
 from app.db.repository import (
+    _is_timestamp_expired,
     get_job,
     get_job_queue_position,
     get_queued_job_positions,
@@ -910,7 +912,7 @@ async def get_job_status(job_id: str, request: Request) -> dict[str, Any]:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"code": ErrorCode.JOB_NOT_FOUND.value, "message": "Job not found"},
             )
-        tracks = get_tracks_for_job(conn, job_id)
+        tracks = get_tracks_for_job(conn, job_id, session_id=session_id)
         queue_pos: int | None = None
         if job.get("status") == JobStatus.QUEUED.value:
             manager = get_job_manager()
@@ -1009,7 +1011,7 @@ async def retry_job_execution(
                 detail={"code": ErrorCode.JOB_NOT_FOUND.value, "message": "Job not found"},
                 headers=rate_headers,
             )
-        tracks = get_tracks_for_job(conn, job_id)
+        tracks = get_tracks_for_job(conn, job_id, session_id=session_id)
 
     active_statuses = {
         JobStatus.QUEUED.value,
@@ -1184,7 +1186,7 @@ async def cancel_job_execution(job_id: str, request: Request) -> dict[str, Any]:
         )
 
     manager = get_job_manager()
-    manager.cancel_job(job_id)
+    manager.cancel_job(job_id, session_id=session_id)
     return {
         "status": "success",
         "data": {
@@ -1307,7 +1309,7 @@ async def stream_job_events(job_id: str, request: Request) -> StreamingResponse:
             current_status = job_row.get("status")
             db_queue_pos: int | None = None
             with get_db_read() as t_conn:
-                raw_tracks = get_tracks_for_job(t_conn, job_id)
+                raw_tracks = get_tracks_for_job(t_conn, job_id, session_id=session_id)
                 if current_status == JobStatus.QUEUED.value:
                     db_queue_pos = (
                         manager.get_queue_position_map().get(job_id)
@@ -1417,7 +1419,9 @@ async def stream_job_events(job_id: str, request: Request) -> StreamingResponse:
                             )
                         )
                         with get_db_read() as t_conn:
-                            live_tracks = get_tracks_for_job(t_conn, event.job_id)
+                            live_tracks = get_tracks_for_job(
+                                t_conn, event.job_id, session_id=session_id
+                            )
                         safe_live_tracks = [
                             {
                                 "track_index": t["track_index"],
@@ -1562,6 +1566,16 @@ async def download_job_file(job_id: str, request: Request) -> Response:
             detail={
                 "code": ErrorCode.INTERNAL_ERROR.value,
                 "message": f"Job is not completed yet (current status: {job.get('status')})",
+            },
+            headers=rate_headers,
+        )
+
+    if _is_timestamp_expired(job.get("expires_at"), datetime.now(UTC)):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": ErrorCode.JOB_NOT_FOUND.value,
+                "message": "Completed file has expired",
             },
             headers=rate_headers,
         )

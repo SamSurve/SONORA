@@ -5,6 +5,7 @@ cross-user data isolation, safe 404 error responses, unauthorized action blockin
 and legacy job protection.
 """
 
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -12,9 +13,16 @@ from fastapi.testclient import TestClient
 
 from app.core.config import settings
 from app.db.database import get_db
-from app.db.repository import create_job, get_job, init_db, list_jobs_paginated
+from app.db.repository import (
+    add_track_to_job,
+    create_job,
+    get_job,
+    get_tracks_for_job,
+    init_db,
+    list_jobs_paginated,
+)
 from app.main import app
-from app.services.job_manager import job_manager
+from app.services.job_manager import JobContext, job_manager
 
 
 def test_session_cookie_initialization() -> None:
@@ -245,3 +253,166 @@ def test_cross_user_attack_scenario(monkeypatch, tmp_path: Path, mock_public_dns
         dl_a = client_a.get(f"/api/v1/downloads/{job_a_id}/file")
         assert dl_a.status_code == 200
         assert dl_a.content == b"dummy mp3 audio content"
+
+
+def test_cross_session_track_retry_while_active_returns_404_not_400(
+    monkeypatch, mock_public_dns
+) -> None:
+    """User B must get 404 (never 400/409 disclosure) when probing active User A track retry."""
+    monkeypatch.setattr(job_manager._executor, "submit", MagicMock())
+    client_a = TestClient(app)
+    client_b = TestClient(app)
+    assert client_a.get("/").status_code == 200
+    assert client_b.get("/").status_code == 200
+    session_a = client_a.cookies.get(settings.SESSION_COOKIE_NAME)
+
+    job_id = "active_cross_session_track_retry"
+    with get_db() as conn:
+        create_job(
+            conn,
+            job_id,
+            "https://www.youtube.com/playlist?list=PL_SEC_ACTIVE",
+            "mp3_320",
+            "320",
+            is_playlist=True,
+            session_id=session_a,
+        )
+        add_track_to_job(conn, job_id, 1, "Track 1")
+
+    ctx = JobContext(job_id)
+    with job_manager._registry_lock:
+        job_manager._active_jobs[job_id] = ctx
+    try:
+        res_b = client_b.post(f"/api/v1/jobs/{job_id}/tracks/1/retry")
+        assert res_b.status_code == 404
+        assert res_b.json()["detail"]["code"] == "JOB_NOT_FOUND"
+    finally:
+        with job_manager._registry_lock:
+            job_manager._active_jobs.pop(job_id, None)
+
+
+def test_cancel_job_enforces_session_ownership_at_service_layer(
+    monkeypatch, mock_public_dns
+) -> None:
+    """Service-layer cancel_job rejects wrong/blank session_id without setting cancel_event."""
+    monkeypatch.setattr(job_manager._executor, "submit", MagicMock())
+    client_a = TestClient(app)
+    assert client_a.get("/").status_code == 200
+    session_a = client_a.cookies.get(settings.SESSION_COOKIE_NAME)
+
+    submit = client_a.post(
+        "/api/v1/jobs",
+        json={"url": "https://www.youtube.com/watch?v=svc_cancel_1", "profile": "standard"},
+    )
+    assert submit.status_code == 201
+    job_id = submit.json()["data"]["job_id"]
+    ctx = job_manager.get_active_context(job_id)
+    assert ctx is not None
+
+    assert job_manager.cancel_job(job_id, session_id="wrong-session-id") is False
+    assert job_manager.cancel_job(job_id, session_id="") is False
+    assert ctx.cancel_event.is_set() is False
+
+    assert job_manager.cancel_job(job_id, session_id=session_a) is True
+    assert ctx.cancel_event.is_set() is True
+
+    with job_manager._registry_lock:
+        job_manager._active_jobs.pop(job_id, None)
+
+
+def test_expired_session_is_rotated_and_loses_job_and_download_access(
+    monkeypatch, tmp_path: Path, mock_public_dns
+) -> None:
+    """Expired sessions are rotated server-side and cannot access prior jobs or downloads."""
+    monkeypatch.setattr(job_manager._executor, "submit", MagicMock())
+    client = TestClient(app)
+    assert client.get("/").status_code == 200
+    old_session = client.cookies.get(settings.SESSION_COOKIE_NAME)
+    assert old_session
+
+    completed_dir = settings.COMPLETED_DIR / "exp_sess_job"
+    completed_dir.mkdir(parents=True, exist_ok=True)
+    completed_file = completed_dir / "song.mp3"
+    completed_file.write_bytes(b"private-audio-payload")
+
+    job_id = "exp_sess_job"
+    with get_db() as conn:
+        create_job(
+            conn,
+            job_id,
+            "https://www.youtube.com/watch?v=exp_sess_1",
+            "mp3_320",
+            "320",
+            session_id=old_session,
+        )
+        conn.execute(
+            "UPDATE jobs SET status = 'completed', file_path = ? WHERE id = ?",
+            (str(completed_file), job_id),
+        )
+        add_track_to_job(conn, job_id, 1, "Private Song")
+
+    # Owner can access while session is valid
+    assert client.get(f"/api/v1/jobs/{job_id}").status_code == 200
+    assert client.get(f"/api/v1/downloads/{job_id}/file").status_code == 200
+
+    # Expire the session in SQLite
+    past_iso = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE sessions SET expires_at = ? WHERE session_id = ?",
+            (past_iso, old_session),
+        )
+
+    # Replaying expired cookie triggers rotation and denies access to old session's resources
+    res_status = client.get(f"/api/v1/jobs/{job_id}")
+    assert res_status.status_code == 404
+    new_session = res_status.cookies.get(settings.SESSION_COOKIE_NAME)
+    assert new_session and new_session != old_session
+
+    assert client.get("/api/v1/jobs").json()["data"]["items"] == []
+    assert client.get(f"/api/v1/downloads/{job_id}/file").status_code == 404
+    assert client.post(f"/api/v1/jobs/{job_id}/cancel").status_code == 404
+    assert client.post(f"/api/v1/jobs/{job_id}/retry").status_code == 404
+    assert client.delete(f"/api/v1/jobs/{job_id}").status_code == 404
+
+
+def test_expired_job_download_blocked_and_forged_cookie_rejected(
+    tmp_path: Path,
+) -> None:
+    """Expired job files cannot be downloaded and malformed cookies cannot access owned jobs."""
+    owner_client = TestClient(app)
+    assert owner_client.get("/").status_code == 200
+    owner_session = owner_client.cookies.get(settings.SESSION_COOKIE_NAME)
+
+    job_id = "expired_ttl_dl_job"
+    completed_dir = settings.COMPLETED_DIR / job_id
+    completed_dir.mkdir(parents=True, exist_ok=True)
+    completed_file = completed_dir / "expired.mp3"
+    completed_file.write_bytes(b"expired-bytes")
+
+    past_exp = (datetime.now(UTC) - timedelta(minutes=2)).isoformat()
+    with get_db() as conn:
+        create_job(
+            conn,
+            job_id,
+            "https://example.com/expired",
+            "mp3_320",
+            "320",
+            session_id=owner_session,
+        )
+        conn.execute(
+            "UPDATE jobs SET status = 'completed', file_path = ?, expires_at = ? WHERE id = ?",
+            (str(completed_file), past_exp, job_id),
+        )
+        assert get_tracks_for_job(conn, job_id, session_id="") == []
+        assert get_tracks_for_job(conn, job_id, session_id="forged-session") == []
+
+    # Expired TTL blocks download even before janitor sweep
+    dl_res = owner_client.get(f"/api/v1/downloads/{job_id}/file")
+    assert dl_res.status_code == 404
+
+    # Forged / short cookie is ignored & rotated, never accessing owner's job
+    attacker = TestClient(app)
+    attacker.cookies.set(settings.SESSION_COOKIE_NAME, "short_forged")
+    assert attacker.get(f"/api/v1/jobs/{job_id}").status_code == 404
+    assert attacker.get(f"/api/v1/downloads/{job_id}/file").status_code == 404
