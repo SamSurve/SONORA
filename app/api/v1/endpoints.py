@@ -205,9 +205,9 @@ class JobSubmitRequest(BaseModel):
         return DownloadProfile.STANDARD
 
 
-def _sanitize_error_message(msg: str) -> str:
+def _sanitize_error_message(msg: str | None) -> str:
     """Redacts secrets and strips internal system file paths and tracebacks from error strings."""
-    if not msg:
+    if not msg or not isinstance(msg, str) or not msg.strip():
         return "An internal processing error occurred."
     import re
 
@@ -1350,6 +1350,14 @@ async def stream_job_events(job_id: str, request: Request) -> StreamingResponse:
             if active_track_idx is None and safe_tracks:
                 if current_status == JobStatus.COMPLETED.value:
                     active_track_idx = safe_tracks[-1]["track_index"]
+            raw_error = job_row.get("error_message")
+            if isinstance(raw_error, str) and raw_error.strip():
+                safe_error: str | None = _sanitize_error_message(raw_error)
+            elif current_status == JobStatus.FAILED.value:
+                safe_error = _sanitize_error_message("")
+            else:
+                safe_error = None
+
             return {
                 "job_id": job_id,
                 "status": current_status,
@@ -1368,7 +1376,7 @@ async def stream_job_events(job_id: str, request: Request) -> StreamingResponse:
                 "completed_tracks": completed_tracks,
                 "track_index": active_track_idx,
                 "tracks": safe_tracks,
-                "error_message": _sanitize_error_message(job_row.get("error_message", "")),
+                "error_message": safe_error,
             }
 
         try:

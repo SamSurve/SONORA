@@ -333,10 +333,69 @@ class TestSonoraApiEndpoints:
                     assert "track_index" in data
                     assert "speed" in data
                     assert "eta" in data
+                    assert data["error_message"] is None
                     received_event = True
                     break
 
         assert received_event is True
+
+    def test_sse_db_fallback_distinguishes_healthy_from_failed_errors(self) -> None:
+        """Verifies DB SSE fallback sets null error_message for healthy jobs."""
+        from app.core.config import settings
+
+        init_res = client.get("/")
+        assert init_res.status_code == 200
+        session_id = client.cookies.get(settings.SESSION_COOKIE_NAME)
+        assert session_id
+
+        healthy_job_id = "fallback_healthy_queued_1"
+        failed_empty_job_id = "fallback_failed_empty_2"
+        failed_redacted_job_id = "fallback_failed_redacted_3"
+        with get_db_write() as conn:
+            for jid in (healthy_job_id, failed_empty_job_id, failed_redacted_job_id):
+                create_job(
+                    conn,
+                    jid,
+                    "https://example.com/audio",
+                    "mp3",
+                    "320",
+                    session_id=session_id,
+                )
+            update_job_status(
+                conn, healthy_job_id, status="cancelled", progress=25, error_message=""
+            )
+            update_job_status(
+                conn, failed_empty_job_id, status="failed", progress=50, error_message=None
+            )
+            update_job_status(
+                conn,
+                failed_redacted_job_id,
+                status="failed",
+                progress=50,
+                error_message="Network error at /var/internal/work/track.mp3?token=redactedval",
+            )
+
+        def _first_sse_payload(jid: str) -> dict:
+            with client.stream("GET", f"/api/v1/jobs/{jid}/events") as sse_stream:
+                assert sse_stream.status_code == 200
+                for line in sse_stream.iter_lines():
+                    if line.startswith("data: "):
+                        return json.loads(line[6:])
+            raise AssertionError(f"No SSE payload received for {jid}")
+
+        healthy_payload = _first_sse_payload(healthy_job_id)
+        assert healthy_payload["status"] == "cancelled"
+        assert healthy_payload["error_message"] is None
+
+        failed_empty_payload = _first_sse_payload(failed_empty_job_id)
+        assert failed_empty_payload["status"] == "failed"
+        assert failed_empty_payload["error_message"] == "An internal processing error occurred."
+
+        failed_redacted_payload = _first_sse_payload(failed_redacted_job_id)
+        assert failed_redacted_payload["status"] == "failed"
+        assert failed_redacted_payload["error_message"] is not None
+        assert "redactedval" not in failed_redacted_payload["error_message"]
+        assert "/var/internal" not in failed_redacted_payload["error_message"]
 
     def test_cors_origins_comma_separated_parsing(self) -> None:
         """Verifies Settings properly parses comma-separated CORS_ORIGINS strings."""
