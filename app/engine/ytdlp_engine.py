@@ -845,21 +845,61 @@ def execute_download(
         return info or {}
 
 
-def extract_media_info(url: str, is_playlist: bool = False) -> dict[str, Any]:
+def is_explicit_playlist_url(url: str) -> bool:
+    """Returns True when the URL itself unambiguously identifies a playlist/album container."""
+    from urllib.parse import parse_qs, urlparse
+
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower()
+    path = (parsed.path or "").lower()
+    qs = parse_qs(parsed.query or "")
+
+    if "youtube.com" in host or "youtu.be" in host:
+        if path.startswith("/playlist") and qs.get("list"):
+            return True
+        if "music.youtube.com" in host and path.startswith("/browse/vl"):
+            return True
+        return False
+
+    if "soundcloud.com" in host and "/sets/" in path:
+        return True
+    if "bandcamp.com" in host and "/album/" in path:
+        return True
+    return False
+
+
+def extract_media_info(
+    url: str,
+    is_playlist: bool = False,
+    playlist_start: int | None = None,
+    playlist_end: int | None = None,
+) -> dict[str, Any]:
     """Extracts media metadata without downloading streams."""
     install_ssrf_redirect_protection()
+    effective_playlist = bool(is_playlist or is_explicit_playlist_url(url))
+    effective_end = (
+        int(playlist_end)
+        if playlist_end is not None and playlist_end > 0
+        else settings.MAX_PLAYLIST_ITEMS
+    )
     opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "cachedir": False,
         "extract_flat": "in_playlist",
         "skip_download": True,
-        "playlistend": settings.MAX_PLAYLIST_ITEMS,
+        "noplaylist": not effective_playlist,
+        "playlistend": effective_end,
         "socket_timeout": settings.SOCKET_TIMEOUT,
         "allowed_protocols": ["http", "https"],
         "hls_prefer_native": True,
         "external_downloader": "native",
     }
+    if playlist_start is not None and playlist_start >= 1:
+        opts["playliststart"] = int(playlist_start)
     # Optional outbound proxy and cookies configuration (INF-01)
     if settings.YTDLP_PROXY:
         opts["proxy"] = settings.YTDLP_PROXY

@@ -99,6 +99,13 @@ class MetadataRequest(BaseModel):
 
     url: str = Field(..., description="Target media URL to inspect")
     is_playlist: bool = Field(default=False, description="Hint whether URL target is a playlist")
+    offset: int = Field(default=0, ge=0, description="Optional 0-based tracklist offset")
+    limit: int | None = Field(
+        default=None, ge=1, le=500, description="Optional tracklist page size"
+    )
+    fetch_all: bool = Field(
+        default=False, description="Fetch complete paginated playlist up to discovery cap"
+    )
 
 
 class TrackSubmitMeta(BaseModel):
@@ -418,9 +425,21 @@ async def inspect_metadata(
         claimed_probe = manager.circuit_breaker.before_call()
         # Run blocking metadata extraction in threadpool to keep event loop responsive
         loop = asyncio.get_running_loop()
-        result = await loop.run_in_executor(
-            None, extract_metadata, payload.url, payload.is_playlist
-        )
+        if payload.offset == 0 and payload.limit is None and not payload.fetch_all:
+            result = await loop.run_in_executor(
+                None, extract_metadata, payload.url, payload.is_playlist
+            )
+        else:
+            result = await loop.run_in_executor(
+                None,
+                lambda: extract_metadata(
+                    payload.url,
+                    payload.is_playlist,
+                    offset=payload.offset,
+                    limit=payload.limit,
+                    fetch_all=payload.fetch_all,
+                ),
+            )
         manager.circuit_breaker.record_success()
         cb_outcome_recorded = True
         return {"status": "success", "data": result}
