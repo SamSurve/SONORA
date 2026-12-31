@@ -3,7 +3,8 @@
   "batch_name": "Post-1cc02a4 Worktree 5-Part Delivery (Core Hardening, Engine, API, UI & Docs)",
   "excluded_paths": [
     "test_probe.txt",
-    "t, hashlib, pathlib, re, subprocess, sys"
+    "t, hashlib, pathlib, re, subprocess, sys",
+    "SONORA_MASTER_FORENSIC_AUDIT.md"
   ],
   "protected_paths": [
     "app.py",
@@ -45,11 +46,14 @@
         "app/engine/archive_packager.py",
         "app/engine/audio_tagger.py",
         "app/engine/janitor.py",
+        "app/engine/ytdlp_engine.py",
         "tests/test_archive_packager.py",
         "tests/test_archive_storage.py",
         "tests/test_audio_tagger.py",
         "tests/test_audio_tagger_webp.py",
-        "tests/test_concurrency_database.py"
+        "tests/test_concurrency_database.py",
+        "tests/test_ffmpeg_safety_m22.py",
+        "tests/test_telemetry_m29.py"
       ],
       "tests": [
         "tests/test_preservation.py",
@@ -60,8 +64,10 @@
         "tests/test_archive_storage.py",
         "tests/test_audio_tagger.py",
         "tests/test_audio_tagger_webp.py",
+        "tests/test_ffmpeg_safety_m22.py",
         "tests/test_janitor.py",
-        "tests/test_sanitizer.py"
+        "tests/test_sanitizer.py",
+        "tests/test_telemetry_m29.py"
       ]
     },
     {
@@ -83,12 +89,19 @@
         "tests/test_job_manager.py",
         "tests/test_library.py",
         "tests/test_metadata_editor.py",
+        "tests/test_per_track_status_m25.py",
         "tests/test_profiles.py",
         "tests/test_quality_guardrails.py",
+        "tests/test_queue_limits_m30.py",
         "tests/test_quota_enforcement.py",
+        "tests/test_performance_m43.py",
         "tests/test_reliability_disk.py",
+        "tests/test_resilience_m44.py",
         "tests/test_security_multiuser.py",
-        "tests/test_security_proxy_ip.py"
+        "tests/test_security_proxy_ip.py",
+        "tests/test_track_retry_m26.py",
+        "tests/test_uploads_m23.py",
+        "tests/test_video_m21.py"
       ],
       "tests": [
         "tests/test_preservation.py",
@@ -101,13 +114,20 @@
         "tests/test_library.py",
         "tests/test_metadata_editor.py",
         "tests/test_metadata_service.py",
+        "tests/test_per_track_status_m25.py",
+        "tests/test_performance_m43.py",
         "tests/test_profiles.py",
         "tests/test_quality_guardrails.py",
+        "tests/test_queue_limits_m30.py",
         "tests/test_quota_enforcement.py",
         "tests/test_reliability_disk.py",
+        "tests/test_resilience_m44.py",
         "tests/test_security_multiuser.py",
         "tests/test_security_proxy_ip.py",
         "tests/test_startup_recovery.py",
+        "tests/test_track_retry_m26.py",
+        "tests/test_uploads_m23.py",
+        "tests/test_video_m21.py",
         "tests/test_ffmpeg_locator.py"
       ]
     },
@@ -117,20 +137,26 @@
       "commit_message": "feat(ui,ops): update format/quality UI disclosures, search debounce, and Docker entrypoint setup",
       "depends_on": [1, 2, 3],
       "files": [
+        ".dockerignore",
+        ".github/workflows/ci.yml",
         "app/static/css/styles.css",
         "app/static/index.html",
         "app/static/js/app.js",
         "Dockerfile",
         "docker-compose.yml",
         "docker-entrypoint.sh",
+        "tests/test_browser_e2e.py",
         "tests/test_frontend.py",
         "tests/test_frontend_search_debounce.py",
+        "tests/test_multi_job_ui_m31.py",
         "tests/test_production_readiness.py"
       ],
       "tests": [
         "tests/test_preservation.py",
+        "tests/test_browser_e2e.py",
         "tests/test_frontend.py",
         "tests/test_frontend_search_debounce.py",
+        "tests/test_multi_job_ui_m31.py",
         "tests/test_production_readiness.py"
       ]
     },
@@ -148,6 +174,7 @@
         "PLAN.md",
         "PRODUCT_VISION.md",
         "PROJECT_MASTER.md",
+        "README.md",
         "REPAIR_CONC_01_WINDOWS_FILE_LOCK.md",
         "REPAIR_DB_01_SQLITE_CONTENTION.md",
         "REPAIR_INF_01_YOUTUBE_DEPLOYMENT.md",
@@ -161,9 +188,14 @@
         "REPAIR_SEC_03_PROXY_CLIENT_IP_HARDENING.md",
         "REPAIR_UI_01_SEARCH_DEBOUNCE_ABORT.md",
         "SONORA_Option_A_Final_Execution_Checklist.txt",
+        "STATE.md",
+        "TASKS.md",
         "TECH_STACK.md",
         "docs/repositories/INTEGRATION_PLAN.md",
         "docs/roadmap/BATCH_01.md",
+        "docs/roadmap/PHASE_B.md",
+        "docs/roadmap/ROADMAP.md",
+        "migration/parts.json",
         "migration/push_part.py",
         "tests/test_push_part.py"
       ],
