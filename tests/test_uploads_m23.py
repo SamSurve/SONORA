@@ -11,7 +11,9 @@ Verifies:
 5. Frontend HTML/JS wires #media-upload-input and #upload-submit-btn to /api/v1/uploads/jobs.
 """
 
+import asyncio
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -239,6 +241,110 @@ class TestM23UploadEndpointAndPipeline:
         )
         assert res2.status_code == 429
         assert res2.json()["detail"]["code"] == "RATE_LIMIT_EXCEEDED"
+
+    def test_upload_preflight_rejects_oversized_content_length_and_full_quota_before_disk_write(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "MAX_UPLOAD_BYTES", 2048)
+
+        # 1. Early Content-Length rejection leaves TEMP_DIR untouched
+        res_cl = client.post(
+            "/api/v1/uploads/jobs",
+            headers={"Content-Length": str(5 * 1024 * 1024)},
+            files={"file": ("small.wav", b"RIFF\x00\x00\x00\x00WAVE", "audio/wav")},
+            data={"format": "mp3_128", "quality": "128"},
+        )
+        assert res_cl.status_code == 413
+        assert list(settings.TEMP_DIR.iterdir()) == []
+
+        # 2. Disallowed extension (.exe) rejected before writing any temp file
+        res_ext = client.post(
+            "/api/v1/uploads/jobs",
+            files={"file": ("evil.exe", b"MZ" + b"\x00" * 128, "application/octet-stream")},
+            data={"format": "mp3_128", "quality": "128"},
+        )
+        assert res_ext.status_code == 400
+        assert list(settings.TEMP_DIR.iterdir()) == []
+
+    def test_upload_does_not_double_count_reservations_and_blocks_concurrent_overcommit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        wav_bytes = _synth_wav_bytes(tmp_path)
+        size = len(wav_bytes)
+        # Quota allows ONE upload (at ~80% of quota) but NOT two concurrent ones (160%)
+        monkeypatch.setattr(settings, "MAX_SESSION_STORAGE_BYTES", int(size * 1.25))
+
+        probe_entered = threading.Event()
+        probe_release = threading.Event()
+        from app.engine.audio_tagger import probe_media_info_with_ffmpeg as real_probe
+
+        def slow_probe(path: Path):
+            probe_entered.set()
+            probe_release.wait(timeout=5)
+            return real_probe(path)
+
+        monkeypatch.setattr("app.api.v1.endpoints.probe_media_info_with_ffmpeg", slow_probe)
+
+        # Ensure client has an established session cookie first
+        assert client.get("/").status_code == 200
+        cookies = dict(client.cookies)
+
+        results: list[int] = []
+
+        def _upload_one() -> None:
+            c = TestClient(app)
+            c.cookies.update(cookies)
+            r = c.post(
+                "/api/v1/uploads/jobs",
+                files={"file": ("tone.wav", wav_bytes, "audio/wav")},
+                data={"format": "mp3_128", "quality": "128"},
+            )
+            results.append(r.status_code)
+
+        t1 = threading.Thread(target=_upload_one)
+        t1.start()
+        assert probe_entered.wait(timeout=5)
+
+        # Second concurrent upload in same session must fail with 507 (cannot double-commit)
+        c2 = TestClient(app)
+        c2.cookies.update(cookies)
+        res2 = c2.post(
+            "/api/v1/uploads/jobs",
+            files={"file": ("tone2.wav", wav_bytes, "audio/wav")},
+            data={"format": "mp3_128", "quality": "128"},
+        )
+        assert res2.status_code == 507
+
+        probe_release.set()
+        t1.join(timeout=10)
+        # First upload succeeds without double-counting its own bytes in submit_upload_job
+        assert results == [201]
+        assert job_manager._inflight_upload_reservations == {}
+
+    def test_upload_probe_runs_off_event_loop_and_cleans_up_on_cancellation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        wav_bytes = _synth_wav_bytes(tmp_path)
+        probe_thread_ids: list[int] = []
+        main_thread_id = threading.get_ident()
+
+        def cancelling_probe(path: Path):
+            probe_thread_ids.append(threading.get_ident())
+            raise asyncio.CancelledError("Simulated client disconnect")
+
+        monkeypatch.setattr("app.api.v1.endpoints.probe_media_info_with_ffmpeg", cancelling_probe)
+
+        with pytest.raises((asyncio.CancelledError, RuntimeError)):
+            client.post(
+                "/api/v1/uploads/jobs",
+                files={"file": ("cancel.wav", wav_bytes, "audio/wav")},
+                data={"format": "mp3_128", "quality": "128"},
+            )
+
+        assert len(probe_thread_ids) == 1
+        assert probe_thread_ids[0] != main_thread_id
+        assert list(settings.TEMP_DIR.iterdir()) == []
+        assert job_manager._inflight_upload_reservations == {}
 
 
 class TestM23FrontendUploadWiring:

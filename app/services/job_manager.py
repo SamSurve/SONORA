@@ -578,6 +578,7 @@ class JobManager:
         self._queued_order: list[str] = []
         self._queue_lock = threading.Lock()
         self._active_estimated_bytes: dict[str, int] = {}
+        self._inflight_upload_reservations: dict[str, tuple[str | None, int]] = {}
         self._quota_lock = threading.RLock()
         self.rate_limiter = RateLimiter(
             max_requests=settings.RATE_LIMIT_PER_MINUTE,
@@ -703,6 +704,7 @@ class JobManager:
             for tracked_id in list(self._active_estimated_bytes.keys()):
                 if tracked_id not in running_ids:
                     self._active_estimated_bytes.pop(tracked_id, None)
+            self._inflight_upload_reservations.clear()
 
         try:
             with get_db_read() as conn:
@@ -1008,10 +1010,13 @@ class JobManager:
 
         with self._quota_lock:
             active_estimates = dict(self._active_estimated_bytes)
+            inflight_uploads = dict(self._inflight_upload_reservations)
 
+        seen_job_ids: set[str] = set()
         total_bytes = 0
         for job in jobs:
             jid = str(job["id"])
+            seen_job_ids.add(jid)
             if exclude_job_id and jid == exclude_job_id:
                 continue
             raw_db_size = job.get("file_size")
@@ -1033,6 +1038,14 @@ class JobManager:
             )
             reserved = active_estimates.get(jid, 0) if is_active else 0
             total_bytes += max(db_size, disk_size, reserved)
+
+        for jid, (sid, r_bytes) in inflight_uploads.items():
+            if jid in seen_job_ids or (exclude_job_id and jid == exclude_job_id):
+                continue
+            if not isinstance(sid, str) or sid.strip() != norm_session:
+                continue
+            disk_size = get_job_storage_bytes(jid) if include_active_disk else 0
+            total_bytes += max(r_bytes, disk_size)
         return total_bytes
 
     def enforce_session_storage_quota(
@@ -1086,6 +1099,10 @@ class JobManager:
         """Computes remaining outstanding disk reservations across active in-memory & DB jobs."""
         with self._quota_lock:
             mem_reserves = dict(self._active_estimated_bytes)
+            inflight_reserves = {
+                jid: r_bytes
+                for jid, (_sid, r_bytes) in self._inflight_upload_reservations.items()
+            }
 
         db_rows: list[dict[str, Any]] = []
         try:
@@ -1110,11 +1127,62 @@ class JobManager:
                 prev_bytes, prev_path = combined.get(jid, (0, None))
                 combined[jid] = (max(prev_bytes, mem_bytes), prev_path)
 
+        for jid, upload_bytes in inflight_reserves.items():
+            if exclude_job_id and jid == exclude_job_id:
+                continue
+            if upload_bytes > 0:
+                prev_bytes, prev_path = combined.get(jid, (0, None))
+                combined[jid] = (max(prev_bytes, upload_bytes), prev_path)
+
         total_outstanding = 0
         for jid, (reserved, fpath) in combined.items():
             already_on_disk = get_job_storage_bytes(jid, file_path_str=fpath)
             total_outstanding += max(0, reserved - already_on_disk)
         return total_outstanding
+
+    def preflight_upload_quota(
+        self,
+        job_id: str,
+        session_id: str | None,
+        expected_bytes: int = 0,
+    ) -> None:
+        """Atomically validates and optionally reserves expected upload bytes before disk writes."""
+        need = max(0, int(expected_bytes))
+        with self._quota_lock:
+            self._enforce_global_disk_reservation_locked(need_bytes=need, exclude_job_id=job_id)
+            self.enforce_session_storage_quota(
+                session_id=session_id,
+                estimated_bytes=need,
+                exclude_job_id=job_id,
+            )
+            self._inflight_upload_reservations[job_id] = (session_id, need)
+
+    def update_upload_reservation(
+        self,
+        job_id: str,
+        session_id: str | None,
+        bytes_written: int,
+        delta_bytes: int = 0,
+    ) -> None:
+        """Updates an in-flight upload reservation and enforces disk/session quotas mid-stream."""
+        total_need = max(0, int(bytes_written))
+        pending_delta = max(0, int(delta_bytes))
+        with self._quota_lock:
+            self._enforce_global_disk_reservation_locked(
+                need_bytes=pending_delta, exclude_job_id=job_id
+            )
+            self.enforce_session_storage_quota(
+                session_id=session_id,
+                estimated_bytes=total_need,
+                exclude_job_id=job_id,
+            )
+            prev = self._inflight_upload_reservations.get(job_id, (session_id, 0))[1]
+            self._inflight_upload_reservations[job_id] = (session_id, max(prev, total_need))
+
+    def release_upload_reservation(self, job_id: str) -> None:
+        """Releases any transient in-flight upload byte reservation on abort or completion."""
+        with self._quota_lock:
+            self._inflight_upload_reservations.pop(job_id, None)
 
     def _enforce_global_disk_reservation_locked(
         self, need_bytes: int = 0, exclude_job_id: str | None = None
@@ -1480,10 +1548,14 @@ class JobManager:
 
         try:
             with self._quota_lock:
-                self._enforce_global_disk_reservation_locked(need_bytes=need_bytes)
+                self._inflight_upload_reservations.pop(job_id, None)
+                self._enforce_global_disk_reservation_locked(
+                    need_bytes=0, exclude_job_id=job_id
+                )
                 self.enforce_session_storage_quota(
                     session_id=session_id,
                     estimated_bytes=need_bytes,
+                    exclude_job_id=job_id,
                 )
                 with get_db_write() as conn:
                     self._enforce_queue_admission_locked(conn, session_id)

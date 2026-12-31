@@ -44,6 +44,7 @@ from app.core.constants import (
 )
 from app.core.logging import install_secret_redaction_filters, redact_secrets
 from app.core.security import (
+    UPLOAD_ALLOWED_EXTENSIONS,
     InvalidURLException,
     SSRFSecurityException,
     extract_client_ip,
@@ -646,6 +647,21 @@ async def create_upload_conversion_job(
                 headers=rate_headers,
             )
 
+    raw_file_size = getattr(file, "size", None)
+    if (
+        isinstance(raw_file_size, int)
+        and not isinstance(raw_file_size, bool)
+        and raw_file_size > max_upload_bytes
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail={
+                "code": ErrorCode.FILE_TOO_LARGE.value,
+                "message": f"Upload exceeds maximum allowed size of {max_upload_bytes} bytes.",
+            },
+            headers=rate_headers,
+        )
+
     raw_filename = Path(file.filename or "").name
     if not raw_filename:
         raise HTTPException(
@@ -653,6 +669,21 @@ async def create_upload_conversion_job(
             detail={
                 "code": ErrorCode.UNSUPPORTED_MEDIA.value,
                 "message": "Uploaded filename cannot be empty.",
+            },
+            headers=rate_headers,
+        )
+
+    ext = Path(raw_filename).suffix.lower()
+    if ext not in UPLOAD_ALLOWED_EXTENSIONS:
+        allowed = ", ".join(sorted(UPLOAD_ALLOWED_EXTENSIONS))
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": ErrorCode.UNSUPPORTED_MEDIA.value,
+                "message": (
+                    f"Unsupported uploaded media extension '{ext or '(none)'}'. "
+                    f"Allowed: {allowed}."
+                ),
             },
             headers=rate_headers,
         )
@@ -698,15 +729,40 @@ async def create_upload_conversion_job(
             },
             headers=rate_headers,
         ) from exc
+
     request_id = getattr(request.state, "request_id", None)
     job_id = str(uuid.uuid4())
-    temp_dir = get_job_temp_dir(job_id)
+    expected_upload_bytes = (
+        raw_file_size
+        if isinstance(raw_file_size, int)
+        and not isinstance(raw_file_size, bool)
+        and raw_file_size > 0
+        else 0
+    )
+    try:
+        manager.preflight_upload_quota(
+            job_id=job_id,
+            session_id=session_id,
+            expected_bytes=expected_upload_bytes,
+        )
+    except StorageLimitExceededException as exc:
+        raise HTTPException(
+            status_code=status.HTTP_507_INSUFFICIENT_STORAGE,
+            detail={
+                "code": ErrorCode.STORAGE_LIMIT_EXCEEDED.value,
+                "message": redact_secrets(str(exc)),
+            },
+            headers=rate_headers,
+        ) from exc
 
-    ext = Path(raw_filename).suffix.lower()
+    temp_dir = get_job_temp_dir(job_id)
     safe_stem = sanitize_filename(Path(raw_filename).stem) or "upload_source"
     dest_path = safe_path_join(temp_dir, f"{safe_stem}{ext or '.bin'}")
 
     bytes_written = 0
+    last_quota_checked_bytes = 0
+    magic_verified_early = False
+    upload_committed = False
     header_buf = bytearray()
     try:
         with open(dest_path, "wb") as out_fh:
@@ -714,8 +770,8 @@ async def create_upload_conversion_job(
                 chunk = await file.read(65536)
                 if not chunk:
                     break
-                bytes_written += len(chunk)
-                if bytes_written > max_upload_bytes:
+                next_total = bytes_written + len(chunk)
+                if next_total > max_upload_bytes:
                     raise HTTPException(
                         status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
                         detail={
@@ -726,12 +782,43 @@ async def create_upload_conversion_job(
                         },
                         headers=rate_headers,
                     )
+
                 if len(header_buf) < 64:
                     header_buf.extend(chunk[: 64 - len(header_buf)])
-                out_fh.write(chunk)
+                if not magic_verified_early and len(header_buf) >= 64:
+                    validate_upload_magic_bytes(raw_filename, bytes(header_buf))
+                    magic_verified_early = True
 
-        validate_upload_magic_bytes(raw_filename, bytes(header_buf))
-        probe = probe_media_info_with_ffmpeg(dest_path)
+                if (
+                    last_quota_checked_bytes == 0
+                    or (next_total - last_quota_checked_bytes) >= 262144
+                ):
+                    manager.update_upload_reservation(
+                        job_id=job_id,
+                        session_id=session_id,
+                        bytes_written=next_total,
+                        delta_bytes=next_total - bytes_written,
+                    )
+                    last_quota_checked_bytes = next_total
+
+                out_fh.write(chunk)
+                bytes_written = next_total
+
+        if bytes_written == 0:
+            raise InvalidURLException("Uploaded file cannot be empty.")
+
+        if not magic_verified_early:
+            validate_upload_magic_bytes(raw_filename, bytes(header_buf))
+
+        manager.update_upload_reservation(
+            job_id=job_id,
+            session_id=session_id,
+            bytes_written=bytes_written,
+            delta_bytes=0,
+        )
+
+        loop = asyncio.get_running_loop()
+        probe = await loop.run_in_executor(None, probe_media_info_with_ffmpeg, dest_path)
         if not probe.get("recognized"):
             raise InvalidURLException("Uploaded file does not contain a valid media stream.")
         if resolved_fmt in {c.value for c in VideoContainer} and not probe.get("has_video"):
@@ -761,6 +848,7 @@ async def create_upload_conversion_job(
             session_id=session_id,
             request_id=request_id,
         )
+        upload_committed = True
         return {
             "status": "success",
             "data": {
@@ -770,31 +858,26 @@ async def create_upload_conversion_job(
             },
         }
     except HTTPException:
-        cleanup_job_temp_dir(job_id)
         raise
     except QueueFullException as exc:
-        cleanup_job_temp_dir(job_id)
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail={"code": ErrorCode.QUEUE_FULL.value, "message": redact_secrets(str(exc))},
             headers=rate_headers,
         ) from exc
     except InvalidURLException as exc:
-        cleanup_job_temp_dir(job_id)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={"code": ErrorCode.UNSUPPORTED_MEDIA.value, "message": redact_secrets(str(exc))},
             headers=rate_headers,
         ) from exc
     except InvalidFormatException as exc:
-        cleanup_job_temp_dir(job_id)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={"code": ErrorCode.INVALID_FORMAT.value, "message": redact_secrets(str(exc))},
             headers=rate_headers,
         ) from exc
     except StorageLimitExceededException as exc:
-        cleanup_job_temp_dir(job_id)
         raise HTTPException(
             status_code=status.HTTP_507_INSUFFICIENT_STORAGE,
             detail={
@@ -804,7 +887,6 @@ async def create_upload_conversion_job(
             headers=rate_headers,
         ) from exc
     except CircuitBreakerOpenException as exc:
-        cleanup_job_temp_dir(job_id)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={
@@ -814,7 +896,6 @@ async def create_upload_conversion_job(
             headers={**rate_headers, "Retry-After": str(exc.retry_after_seconds)},
         ) from exc
     except Exception as exc:
-        cleanup_job_temp_dir(job_id)
         logger.error("Failed to process uploaded media job: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -825,6 +906,9 @@ async def create_upload_conversion_job(
             headers=rate_headers,
         ) from exc
     finally:
+        if not upload_committed:
+            manager.release_upload_reservation(job_id)
+            cleanup_job_temp_dir(job_id)
         await file.close()
 
 
