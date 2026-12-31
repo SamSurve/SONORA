@@ -50,8 +50,10 @@ from app.db.repository import (
     create_job,
     delete_job_record,
     delete_terminal_jobs_by_ids,
+    fail_unfinished_tracks_for_job,
     get_active_job_ids,
     get_job,
+    get_job_ids_with_unfinished_tracks,
     get_job_queue_position,
     get_queued_job_positions,
     get_tracks_for_job,
@@ -654,34 +656,146 @@ class JobManager:
             else:
                 self._sse_connections_by_session[session_key] = current - 1
 
-    def reconcile_startup_jobs(self) -> int:
-        """Reconciles non-terminal active jobs on server boot.
+    @staticmethod
+    def _has_valid_completed_artifact(file_path_str: str | None) -> bool:
+        """Returns True if file_path_str points to a non-empty file inside COMPLETED_DIR."""
+        if not file_path_str or not isinstance(file_path_str, str):
+            return False
+        try:
+            candidate = Path(file_path_str)
+            if candidate.is_symlink():
+                return False
+            completed_root = settings.COMPLETED_DIR.resolve()
+            resolved = candidate.resolve()
+            return (
+                resolved.is_relative_to(completed_root)
+                and resolved.is_file()
+                and resolved.stat().st_size > 0
+            )
+        except OSError:
+            return False
 
-        Marks orphaned active jobs as FAILED and cleans up scratchpads.
+    @staticmethod
+    def _cleanup_retry_temp_dirs_for_job(job_id: str) -> None:
+        """Removes any '{job_id}_retry_*' scratchpads inside TEMP_DIR."""
+        if not settings.TEMP_DIR.exists():
+            return
+        prefix = f"{job_id}_retry_"
+        try:
+            for item in settings.TEMP_DIR.iterdir():
+                if item.is_dir() and item.name.startswith(prefix):
+                    cleanup_job_temp_dir(item.name)
+        except OSError as exc:
+            logger.debug("Retry temp cleanup scan warning for '%s': %s", job_id, exc)
+
+    def reconcile_startup_jobs(self) -> int:
+        """Reconciles non-terminal active jobs and unfinished tracks safely and idempotently.
+
+        Marks orphaned active jobs and unfinished child tracks as FAILED while preserving
+        valid terminal states, protecting completed files on disk, and leaving any live
+        in-memory worker jobs untouched.
         """
         reconciled_count = 0
+        running_ids = self.get_running_job_ids()
         with self._quota_lock:
-            self._active_estimated_bytes.clear()
-        try:
-            orphaned_ids: set[str] = set()
-            with get_db_read() as conn:
-                orphaned_ids = get_active_job_ids(conn)
+            for tracked_id in list(self._active_estimated_bytes.keys()):
+                if tracked_id not in running_ids:
+                    self._active_estimated_bytes.pop(tracked_id, None)
 
-            for job_id in orphaned_ids:
+        try:
+            with get_db_read() as conn:
+                orphaned_active_ids = get_active_job_ids(conn) - running_ids
+                unfinished_track_job_ids = (
+                    get_job_ids_with_unfinished_tracks(conn) - running_ids - orphaned_active_ids
+                )
+
+            for job_id in sorted(orphaned_active_ids):
                 try:
+                    has_valid_artifact = False
+                    updated_job = False
                     with get_db_write() as conn:
-                        update_job_status(
+                        job_row = get_job(conn, job_id)
+                        if not job_row or job_row.get("status") in TERMINAL_JOB_STATUSES:
+                            continue
+                        has_valid_artifact = self._has_valid_completed_artifact(
+                            job_row.get("file_path")
+                        )
+                        fail_unfinished_tracks_for_job(
                             conn,
                             job_id=job_id,
-                            status=JobStatus.FAILED.value,
                             error_message="Job interrupted by server restart",
                         )
-                    cleanup_job_temp_dir(job_id)
-                    cleanup_job_completed_dir(job_id)
-                    reconciled_count += 1
-                    logger.info("Reconciled orphaned startup job '%s' -> FAILED.", job_id)
+                        if has_valid_artifact:
+                            update_job_status(
+                                conn,
+                                job_id=job_id,
+                                status=JobStatus.COMPLETED.value,
+                                progress=100,
+                                speed=0.0,
+                                eta=0,
+                                error_message="Track retry interrupted by server restart",
+                            )
+                        else:
+                            update_job_status(
+                                conn,
+                                job_id=job_id,
+                                status=JobStatus.FAILED.value,
+                                error_message="Job interrupted by server restart",
+                            )
+                        updated_job = True
+
+                    if updated_job:
+                        self._dequeue_job_order(job_id)
+                        cleanup_job_temp_dir(job_id)
+                        self._cleanup_retry_temp_dirs_for_job(job_id)
+                        if not has_valid_artifact:
+                            cleanup_job_completed_dir(job_id)
+                        reconciled_count += 1
+                        logger.info(
+                            "Reconciled orphaned startup job '%s' -> %s.",
+                            job_id,
+                            JobStatus.COMPLETED.value
+                            if has_valid_artifact
+                            else JobStatus.FAILED.value,
+                        )
                 except Exception as e:
                     logger.error("Error reconciling startup job '%s': %s", job_id, e)
+
+            for job_id in sorted(unfinished_track_job_ids):
+                try:
+                    updated_tracks = 0
+                    with get_db_write() as conn:
+                        job_row = get_job(conn, job_id)
+                        if job_row and job_row.get("status") in ACTIVE_JOB_STATUSES:
+                            continue
+                        updated_tracks = fail_unfinished_tracks_for_job(
+                            conn,
+                            job_id=job_id,
+                            error_message="Track interrupted by server restart",
+                        )
+                    if updated_tracks > 0:
+                        cleanup_job_temp_dir(job_id)
+                        self._cleanup_retry_temp_dirs_for_job(job_id)
+                        reconciled_count += 1
+                        logger.info(
+                            "Reconciled %d unfinished child tracks for terminal job '%s'.",
+                            updated_tracks,
+                            job_id,
+                        )
+                except Exception as e:
+                    logger.error(
+                        "Error reconciling unfinished tracks for job '%s': %s", job_id, e
+                    )
+
+            # Purge any orphaned *_retry_* scratchpads whose parent job is no longer running
+            if settings.TEMP_DIR.exists():
+                with get_db_read() as conn:
+                    still_active = get_active_job_ids(conn) | running_ids
+                for item in settings.TEMP_DIR.iterdir():
+                    if item.is_dir() and "_retry_" in item.name:
+                        parent_job_id = item.name.split("_retry_", 1)[0]
+                        if parent_job_id not in still_active:
+                            cleanup_job_temp_dir(item.name)
         except Exception as e:
             logger.error("Failed to query orphaned startup jobs: %s", e)
         return reconciled_count

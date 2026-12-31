@@ -378,6 +378,40 @@ def get_active_job_ids(conn: sqlite3.Connection) -> set[str]:
     return {row[0] for row in cursor.fetchall()}
 
 
+def get_job_ids_with_unfinished_tracks(conn: sqlite3.Connection) -> set[str]:
+    """Returns job IDs that still have child tracks in non-terminal states."""
+    cursor = conn.execute(
+        """
+        SELECT DISTINCT job_id
+        FROM tracks
+        WHERE status IN ('pending', 'downloading', 'converting', 'tagging')
+        """
+    )
+    return {row[0] for row in cursor.fetchall()}
+
+
+def fail_unfinished_tracks_for_job(
+    conn: sqlite3.Connection,
+    job_id: str,
+    error_message: str,
+) -> int:
+    """Marks non-terminal child tracks as failed without altering terminal tracks."""
+    cursor = conn.execute(
+        """
+        UPDATE tracks
+        SET status = 'failed',
+            error_message = CASE
+                WHEN error_message IS NULL OR TRIM(error_message) = '' THEN ?
+                ELSE error_message
+            END
+        WHERE job_id = ?
+          AND status IN ('pending', 'downloading', 'converting', 'tagging')
+        """,
+        (error_message, job_id),
+    )
+    return cursor.rowcount or 0
+
+
 def list_active_disk_reservations(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     """Lists active jobs with non-zero disk byte reservations (M44)."""
     cursor = conn.execute(
