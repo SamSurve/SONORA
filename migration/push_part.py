@@ -54,6 +54,7 @@ class Manifest:
     excluded_paths: frozenset[str]
     protected_paths: frozenset[str]
     parts: tuple[PartSpec, ...]
+    local_only_paths: frozenset[str] = frozenset()
 
     def get_part(self, part_num: int) -> PartSpec:
         for p in self.parts:
@@ -90,6 +91,7 @@ def load_manifest(manifest_path: Path = DEFAULT_MANIFEST_PATH) -> Manifest:
     """Loads and validates the 5-part manifest against protected-file and uniqueness rules."""
     raw: dict[str, Any] = json.loads(manifest_path.read_text(encoding="utf-8"))
     excluded = frozenset(_norm_rel(p) for p in raw.get("excluded_paths", []))
+    local_only = frozenset(_norm_rel(p) for p in raw.get("local_only_paths", []))
     protected = frozenset(_norm_rel(p) for p in raw.get("protected_paths", [])) | FORBIDDEN_PATHS
 
     raw_parts = raw.get("parts")
@@ -121,6 +123,10 @@ def load_manifest(manifest_path: Path = DEFAULT_MANIFEST_PATH) -> Manifest:
                 raise ValueError(f"Protected path '{f}' cannot be included in Part {part_num}.")
             if _matches_path_or_prefix(f, excluded):
                 raise ValueError(f"Excluded path '{f}' cannot be included in Part {part_num}.")
+            if _matches_path_or_prefix(f, local_only):
+                raise ValueError(
+                    f"Local-only/deferred path '{f}' cannot be included in Part {part_num}."
+                )
             if f in seen_files:
                 raise ValueError(
                     f"Duplicate file '{f}' in Part {seen_files[f]} and Part {part_num}."
@@ -143,6 +149,7 @@ def load_manifest(manifest_path: Path = DEFAULT_MANIFEST_PATH) -> Manifest:
         excluded_paths=excluded,
         protected_paths=protected,
         parts=tuple(parsed_parts),
+        local_only_paths=local_only,
     )
 
 
@@ -208,12 +215,12 @@ def audit_manifest_against_repo(manifest: Manifest, repo_root: Path) -> dict[str
     missing_on_disk = sorted(f for f in all_assigned if not (repo_root / f).exists())
 
     dirty = get_working_tree_paths(repo_root)
+    ignored = manifest.excluded_paths | manifest.local_only_paths
     unassigned_dirty = sorted(
-        f
-        for f in dirty
-        if f not in all_assigned and not _matches_path_or_prefix(f, manifest.excluded_paths)
+        f for f in dirty if f not in all_assigned and not _matches_path_or_prefix(f, ignored)
     )
     excluded_present = sorted(f for f in manifest.excluded_paths if (repo_root / f).exists())
+    local_only_present = sorted(f for f in manifest.local_only_paths if (repo_root / f).exists())
 
     return {
         "ok": not missing_on_disk and not unassigned_dirty,
@@ -221,6 +228,7 @@ def audit_manifest_against_repo(manifest: Manifest, repo_root: Path) -> dict[str
         "missing_on_disk": missing_on_disk,
         "unassigned_dirty": unassigned_dirty,
         "excluded_present": excluded_present,
+        "local_only_present": local_only_present,
     }
 
 
