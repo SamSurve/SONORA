@@ -14,7 +14,7 @@ from collections import deque
 from collections.abc import AsyncGenerator, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
 from fastapi import (
@@ -85,6 +85,7 @@ from app.services.job_manager import (
     job_manager,
 )
 from app.services.metadata_service import extract_metadata
+from app.services.playlist_sync_service import analyze_playlist_sync
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +121,37 @@ class TrackSubmitMeta(BaseModel):
     id: str | None = Field(default=None, max_length=256)
     url: str | None = Field(default=None, max_length=2048)
     artist: str | None = Field(default=None, max_length=500)
+
+
+class PlaylistSyncRequest(BaseModel):
+    """Payload for Smart Playlist Sync inspection (Commit #12)."""
+
+    url: str = Field(..., description="Playlist URL to compare against persistent history")
+    is_playlist: bool = Field(default=True)
+    fetch_all: bool = Field(default=True)
+
+
+class PlaylistSyncDownloadRequest(BaseModel):
+    """Payload for Smart Playlist Sync selective/full download (Commit #12/#13)."""
+
+    url: str = Field(..., description="Playlist URL to synchronize")
+    mode: Literal["new_only", "retry_failed", "new_and_failed", "full"] = Field(
+        default="new_only",
+        description="Sync download mode",
+    )
+    format: str = Field(default="mp3_320")
+    quality: str = Field(default="320")
+    profile: DownloadProfile | str | None = Field(default=DownloadProfile.STANDARD)
+    video_container: str | None = Field(default=None)
+    video_resolution: str | None = Field(default=None)
+    selected_indices: list[int] | None = Field(default=None)
+    metadata_overrides: MetadataOverride | None = Field(default=None)
+    track_overrides: dict[int, MetadataOverride] | None = Field(default=None)
+
+    @field_validator("profile", mode="before")
+    @classmethod
+    def validate_profile(cls, v: Any) -> DownloadProfile | str | None:
+        return JobSubmitRequest.validate_profile(v)
 
 
 class JobSubmitRequest(BaseModel):
@@ -1857,6 +1889,228 @@ async def get_saved_playlist_detail(playlist_id: str, request: Request) -> dict[
 
     clean_pl["tracks"] = clean_tracks
     return {"status": "success", "data": clean_pl}
+
+
+@router.post("/playlists/sync")
+async def sync_playlist_status(
+    payload: PlaylistSyncRequest, request: Request, response: Response
+) -> dict[str, Any]:
+    """Compares live playlist entries against persistent session history (Commit #12)."""
+    manager = get_job_manager()
+    rate_headers = _enforce_rate_limit(
+        manager.metadata_rate_limiter,
+        request,
+        response,
+        detail_message="Metadata inspection rate limit exceeded. Please wait before retrying.",
+    )
+    session_id, _ = get_or_create_session_id(request)
+    try:
+        validate_url(payload.url, resolve_dns=False)
+        loop = asyncio.get_running_loop()
+        result = await loop.run_in_executor(
+            None,
+            lambda: analyze_playlist_sync(
+                url=payload.url,
+                session_id=session_id,
+                is_playlist=payload.is_playlist,
+                fetch_all=payload.fetch_all,
+            ),
+        )
+        return {"status": "success", "data": result}
+    except (InvalidURLException, SSRFSecurityException) as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": ErrorCode.SSRF_VIOLATION.value
+                if isinstance(e, SSRFSecurityException)
+                else ErrorCode.INVALID_URL.value,
+                "message": redact_secrets(str(e)),
+            },
+            headers=rate_headers,
+        ) from e
+    except Exception as e:
+        logger.error("Playlist sync inspection failed: %s", e)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "code": ErrorCode.EXTRACTION_FAILED.value,
+                "message": _sanitize_error_message(str(e)),
+            },
+            headers=rate_headers,
+        ) from e
+
+
+@router.post("/playlists/sync/download", status_code=status.HTTP_200_OK)
+async def download_synced_playlist(
+    payload: PlaylistSyncDownloadRequest, request: Request, response: Response
+) -> dict[str, Any]:
+    """Queues a sync download job for new, failed, or full playlist tracks without duplicates."""
+    manager = get_job_manager()
+    rate_headers = _enforce_rate_limit(
+        manager.rate_limiter,
+        request,
+        response,
+        detail_message="Submission rate limit exceeded. Please wait a minute before retrying.",
+    )
+    session_id, _ = get_or_create_session_id(request)
+    client_ip = extract_client_ip(request)
+    request_id = getattr(request.state, "request_id", None)
+
+    try:
+        validate_url(payload.url, resolve_dns=False)
+        loop = asyncio.get_running_loop()
+        sync_result = await loop.run_in_executor(
+            None,
+            lambda: analyze_playlist_sync(
+                url=payload.url,
+                session_id=session_id,
+                is_playlist=True,
+                fetch_all=True,
+            ),
+        )
+    except (InvalidURLException, SSRFSecurityException) as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": ErrorCode.SSRF_VIOLATION.value
+                if isinstance(e, SSRFSecurityException)
+                else ErrorCode.INVALID_URL.value,
+                "message": redact_secrets(str(e)),
+            },
+            headers=rate_headers,
+        ) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "code": ErrorCode.EXTRACTION_FAILED.value,
+                "message": _sanitize_error_message(str(e)),
+            },
+            headers=rate_headers,
+        ) from e
+
+    if payload.mode == "new_only":
+        candidates = list(sync_result["new_tracks"])
+    elif payload.mode == "retry_failed":
+        candidates = list(sync_result["failed_tracks"])
+    elif payload.mode == "new_and_failed":
+        candidates = list(sync_result["new_tracks"]) + list(sync_result["failed_tracks"])
+    else:
+        candidates = list(sync_result["tracks"])
+
+    if payload.selected_indices is not None:
+        allowed_set = {int(i) for i in payload.selected_indices if int(i) >= 1}
+        candidates = [t for t in candidates if int(t["index"]) in allowed_set]
+
+    # Deduplicate by canonical track index while preserving order
+    seen_indices: set[int] = set()
+    target_tracks: list[dict[str, Any]] = []
+    for t in candidates:
+        idx = int(t["index"])
+        if idx not in seen_indices:
+            seen_indices.add(idx)
+            target_tracks.append(t)
+
+    if not target_tracks:
+        return {
+            "status": "success",
+            "data": {
+                "up_to_date": True,
+                "job_id": None,
+                "mode": payload.mode,
+                "target_count": 0,
+                "skipped_downloaded_count": sync_result["summary"]["downloaded_count"],
+                "summary": sync_result["summary"],
+            },
+        }
+
+    fields_set = payload.model_fields_set
+    explicit_format = payload.format if "format" in fields_set else None
+    explicit_quality = payload.quality if "quality" in fields_set else None
+    explicit_profile = payload.profile if "profile" in fields_set else None
+
+    try:
+        job_id = manager.submit_job(
+            url=payload.url,
+            target_format=explicit_format,
+            quality=explicit_quality,
+            profile=explicit_profile,
+            is_playlist=True,
+            selected_indices=[int(t["index"]) for t in target_tracks],
+            title=sync_result["title"],
+            client_id=client_ip,
+            metadata_overrides=payload.metadata_overrides,
+            track_overrides=payload.track_overrides,
+            session_id=session_id,
+            request_id=request_id,
+            check_rate_limit=False,
+            artist=sync_result["uploader"],
+            album=sync_result["title"],
+            video_container=payload.video_container,
+            video_resolution=payload.video_resolution,
+            tracks=[
+                {
+                    "index": int(t["index"]),
+                    "id": t.get("id"),
+                    "url": t.get("url"),
+                    "artist": t.get("artist"),
+                    "title": t.get("title"),
+                    "duration_seconds": int(t.get("duration_seconds") or 0),
+                }
+                for t in target_tracks
+            ],
+        )
+        return {
+            "status": "success",
+            "data": {
+                "up_to_date": False,
+                "job_id": job_id,
+                "status": JobStatus.QUEUED.value,
+                "mode": payload.mode,
+                "target_count": len(target_tracks),
+                "queue_position": manager.get_queue_position(job_id),
+                "summary": sync_result["summary"],
+            },
+        }
+    except PlaylistQuotaExceededException as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": ErrorCode.STORAGE_LIMIT_EXCEEDED.value,
+                "message": redact_secrets(str(e)),
+            },
+            headers=rate_headers,
+        ) from e
+    except QueueFullException as e:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={"code": ErrorCode.QUEUE_FULL.value, "message": redact_secrets(str(e))},
+            headers=rate_headers,
+        ) from e
+    except StorageLimitExceededException as e:
+        raise HTTPException(
+            status_code=status.HTTP_507_INSUFFICIENT_STORAGE,
+            detail={
+                "code": ErrorCode.STORAGE_LIMIT_EXCEEDED.value,
+                "message": redact_secrets(str(e)),
+            },
+            headers=rate_headers,
+        ) from e
+    except CircuitBreakerOpenException as e:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": ErrorCode.CIRCUIT_BREAKER_OPEN.value,
+                "message": redact_secrets(str(e)),
+            },
+            headers={**rate_headers, "Retry-After": str(e.retry_after_seconds)},
+        ) from e
+    except InvalidFormatException as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": ErrorCode.INVALID_FORMAT.value, "message": redact_secrets(str(e))},
+            headers=rate_headers,
+        ) from e
 
 
 @router.get("/profiles")

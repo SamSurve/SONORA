@@ -751,13 +751,20 @@ def build_ydl_options(
                 VideoContainer.MP4.value
             )
 
+    effective_playlist_end = None
+    if is_playlist:
+        if selected_indices:
+            effective_playlist_end = max(settings.MAX_PLAYLIST_ITEMS, max(selected_indices))
+        else:
+            effective_playlist_end = settings.MAX_PLAYLIST_ITEMS
+
     opts: dict[str, Any] = {
         "format": format_selector,
         "outtmpl": outtmpl,
         "ffmpeg_location": str(Path(ffmpeg_bin).parent),
         "writethumbnail": True,
         "noplaylist": not is_playlist,
-        "playlistend": settings.MAX_PLAYLIST_ITEMS if is_playlist else None,
+        "playlistend": effective_playlist_end,
         "socket_timeout": settings.SOCKET_TIMEOUT,
         "allowed_protocols": ["http", "https"],
         "hls_prefer_native": True,

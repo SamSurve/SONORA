@@ -1416,3 +1416,32 @@ def backfill_playlist_history_from_jobs(conn: sqlite3.Connection) -> int:
             )
         migrated += 1
     return migrated
+
+
+def mark_playlist_sync_presence(
+    conn: sqlite3.Connection,
+    playlist_id: str,
+    present_track_keys: set[str],
+    synced_at: str,
+) -> None:
+    """Updates online presence flags and sync timestamp without deleting local track history."""
+    rows = conn.execute(
+        "SELECT id, track_key FROM playlist_tracks WHERE playlist_id = ?",
+        (playlist_id,),
+    ).fetchall()
+    for row in rows:
+        flag = 1 if row["track_key"] in present_track_keys else 0
+        if flag:
+            conn.execute(
+                "UPDATE playlist_tracks SET is_present_online = 1, last_seen_at = ? WHERE id = ?",
+                (synced_at, row["id"]),
+            )
+        else:
+            conn.execute(
+                "UPDATE playlist_tracks SET is_present_online = 0 WHERE id = ?",
+                (row["id"],),
+            )
+    conn.execute(
+        "UPDATE playlists SET last_synced_at = ?, updated_at = ? WHERE id = ?",
+        (synced_at, synced_at, playlist_id),
+    )
