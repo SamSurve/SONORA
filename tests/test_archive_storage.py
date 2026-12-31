@@ -16,7 +16,14 @@ from unittest.mock import patch
 
 import pytest
 
-from app.engine.archive_packager import create_playlist_zip
+from app.engine.archive_packager import (
+    ArchiveLimitExceededError,
+    CorruptArchiveError,
+    cleanup_stale_archive_temps,
+    create_playlist_zip,
+    merge_track_into_archive,
+    verify_zip_archive,
+)
 from app.engine.ytdlp_engine import DownloadCancelledException
 
 
@@ -138,3 +145,116 @@ class TestPlaylistArchiveStorageOptimization:
         # Staging file must be cleaned up
         staging_files = [f for f in job_dir.iterdir() if f.name.endswith(".tmp")]
         assert len(staging_files) == 0
+        # Valid user media files MUST never be deleted when packaging fails
+        for i in range(1, 3):
+            assert (job_dir / f"track_{i}.mp3").exists()
+
+    def test_atomic_replace_failure_preserves_existing_valid_archive_and_user_media(
+        self, tmp_path: Path
+    ) -> None:
+        """If final atomic replace fails, existing archive and source media stay intact."""
+        job_dir = tmp_path / "completed_atomic"
+        job_dir.mkdir(parents=True, exist_ok=True)
+        existing_zip = job_dir / "My Album.zip"
+        with zipfile.ZipFile(existing_zip, "w") as zf:
+            zf.writestr("000 - Existing.mp3", b"existing-valid-archive-content")
+
+        track1 = job_dir / "001 - New Track.mp3"
+        track1.write_bytes(b"new-valid-user-media")
+
+        with patch.object(Path, "replace", side_effect=OSError(13, "Permission denied")):
+            with pytest.raises(OSError, match="Permission denied"):
+                create_playlist_zip(
+                    job_id="job_atomic",
+                    job_completed_dir=job_dir,
+                    playlist_title="My Album",
+                    reclaim_source_files=True,
+                )
+
+        # Pre-existing valid ZIP and valid user track are both preserved
+        assert existing_zip.exists()
+        with zipfile.ZipFile(existing_zip, "r") as zf:
+            assert zf.read("000 - Existing.mp3") == b"existing-valid-archive-content"
+        assert track1.exists()
+        assert [f for f in job_dir.iterdir() if f.name.endswith(".tmp")] == []
+
+    def test_corrupt_archive_detection_and_merge_recovery(self, tmp_path: Path) -> None:
+        """Corrupt ZIPs are rejected without modifying source media or leaking staging files."""
+        job_dir = tmp_path / "completed_corrupt"
+        job_dir.mkdir(parents=True, exist_ok=True)
+
+        corrupt_zip = job_dir / "corrupt.zip"
+        corrupt_zip.write_bytes(b"PK\x03\x04not-a-valid-zip-central-directory")
+        new_track = job_dir / "002 - Recovered.mp3"
+        new_track.write_bytes(b"valid-recovered-audio")
+
+        with pytest.raises(CorruptArchiveError):
+            verify_zip_archive(corrupt_zip)
+
+        with pytest.raises(CorruptArchiveError):
+            merge_track_into_archive(
+                existing_zip_path=corrupt_zip,
+                new_track_file=new_track,
+                track_index=2,
+            )
+
+        assert new_track.exists()
+        assert [f for f in job_dir.iterdir() if f.name.endswith(".tmp")] == []
+
+    def test_merge_cancellation_and_stale_temp_cleanup_preserve_valid_media(
+        self, tmp_path: Path
+    ) -> None:
+        """Cancelled merge and stale temp cleanup never delete valid archives or media."""
+        job_dir = tmp_path / "completed_merge_recover"
+        job_dir.mkdir(parents=True, exist_ok=True)
+
+        valid_zip = job_dir / "Playlist.zip"
+        with zipfile.ZipFile(valid_zip, "w") as zf:
+            zf.writestr("001 - Track One.mp3", b"track-one-audio")
+
+        stale_tmp = job_dir / ".Playlist.stale.zip.tmp"
+        stale_tmp.write_bytes(b"aborted-partial-zip")
+        valid_loose = job_dir / "002 - Track Two.mp3"
+        valid_loose.write_bytes(b"track-two-audio")
+
+        removed = cleanup_stale_archive_temps(job_dir)
+        assert removed == 1
+        assert not stale_tmp.exists()
+        assert valid_zip.exists()
+        assert valid_loose.exists()
+
+        cancel_event = threading.Event()
+        cancel_event.set()
+        with pytest.raises(DownloadCancelledException):
+            merge_track_into_archive(
+                existing_zip_path=valid_zip,
+                new_track_file=valid_loose,
+                track_index=2,
+                cancel_event=cancel_event,
+            )
+
+        verify_zip_archive(valid_zip)
+        assert valid_loose.exists()
+        assert [f for f in job_dir.iterdir() if f.name.endswith(".tmp")] == []
+
+    def test_archive_limit_exceeded_preserves_source_tracks(self, tmp_path: Path) -> None:
+        """ArchiveLimitExceededError cleans staging and preserves valid user media."""
+        job_dir = tmp_path / "completed_limit"
+        job_dir.mkdir(parents=True, exist_ok=True)
+        t1 = job_dir / "001 - A.mp3"
+        t2 = job_dir / "002 - B.mp3"
+        t1.write_bytes(os.urandom(8192))
+        t2.write_bytes(os.urandom(8192))
+
+        with pytest.raises(ArchiveLimitExceededError):
+            create_playlist_zip(
+                job_id="job_lim",
+                job_completed_dir=job_dir,
+                playlist_title="Too Big",
+                reclaim_source_files=True,
+                max_archive_bytes=1024,
+            )
+
+        assert t1.exists()
+        assert t2.exists()
+        assert [f for f in job_dir.iterdir() if f.name.endswith(".tmp")] == []

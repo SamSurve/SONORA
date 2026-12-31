@@ -65,7 +65,11 @@ from app.db.repository import (
     update_job_status,
     update_track_status,
 )
-from app.engine.archive_packager import create_playlist_zip, merge_track_into_archive
+from app.engine.archive_packager import (
+    cleanup_stale_archive_temps,
+    create_playlist_zip,
+    merge_track_into_archive,
+)
 from app.engine.audio_tagger import (
     convert_audio,
     remux_or_convert_video,
@@ -791,15 +795,19 @@ class JobManager:
                         "Error reconciling unfinished tracks for job '%s': %s", job_id, e
                     )
 
-            # Purge any orphaned *_retry_* scratchpads whose parent job is no longer running
+            # Purge any orphaned *_retry_* scratchpads and stale *.zip.tmp files for inactive jobs
+            with get_db_read() as conn:
+                still_active = get_active_job_ids(conn) | running_ids
             if settings.TEMP_DIR.exists():
-                with get_db_read() as conn:
-                    still_active = get_active_job_ids(conn) | running_ids
                 for item in settings.TEMP_DIR.iterdir():
                     if item.is_dir() and "_retry_" in item.name:
                         parent_job_id = item.name.split("_retry_", 1)[0]
                         if parent_job_id not in still_active:
                             cleanup_job_temp_dir(item.name)
+            if settings.COMPLETED_DIR.exists():
+                for item in settings.COMPLETED_DIR.iterdir():
+                    if item.is_dir() and item.name not in still_active:
+                        cleanup_stale_archive_temps(item)
         except Exception as e:
             logger.error("Failed to query orphaned startup jobs: %s", e)
         return reconciled_count
@@ -3150,6 +3158,7 @@ class JobManager:
                     existing_zip_path=existing_path,
                     new_track_file=staged_track,
                     track_index=track_index,
+                    cancel_event=context.cancel_event,
                 )
                 if staged_track.exists():
                     staged_track.unlink()
