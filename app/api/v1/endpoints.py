@@ -58,9 +58,12 @@ from app.db.repository import (
     _is_timestamp_expired,
     get_job,
     get_job_queue_position,
+    get_playlist_history_by_id,
+    get_playlist_track_history,
     get_queued_job_positions,
     get_tracks_for_job,
     list_jobs_paginated,
+    list_playlist_history,
 )
 from app.engine.audio_tagger import probe_media_info_with_ffmpeg
 from app.engine.janitor import cleanup_job_temp_dir, get_job_temp_dir
@@ -114,6 +117,9 @@ class TrackSubmitMeta(BaseModel):
     index: int = Field(..., ge=1)
     title: str | None = Field(default=None, max_length=500)
     duration_seconds: int = Field(default=0, ge=0)
+    id: str | None = Field(default=None, max_length=256)
+    url: str | None = Field(default=None, max_length=2048)
+    artist: str | None = Field(default=None, max_length=500)
 
 
 class JobSubmitRequest(BaseModel):
@@ -1784,6 +1790,73 @@ async def download_job_file(job_id: str, request: Request) -> Response:
         media_type=media_type,
         headers={**rate_headers, "Accept-Ranges": "bytes"},
     )
+
+
+@router.get("/playlists")
+async def list_saved_playlists(
+    request: Request,
+    page: int = 1,
+    page_size: int = 20,
+) -> dict[str, Any]:
+    """Lists persistent playlist download history scoped to the calling session."""
+    session_id, _ = get_or_create_session_id(request)
+    safe_page = max(1, page)
+    safe_size = max(1, min(100, page_size))
+    offset = (safe_page - 1) * safe_size
+
+    with get_db_read() as conn:
+        items, total_count = list_playlist_history(
+            conn, session_id=session_id, limit=safe_size, offset=offset
+        )
+
+    sanitized_items = []
+    for item in items:
+        row = dict(item)
+        row.pop("archive_path", None)
+        sanitized_items.append(row)
+
+    total_pages = math.ceil(total_count / safe_size) if total_count > 0 else 1
+    return {
+        "status": "success",
+        "data": {
+            "items": sanitized_items,
+            "pagination": {
+                "page": safe_page,
+                "page_size": safe_size,
+                "total_items": total_count,
+                "total_pages": total_pages,
+                "has_next": safe_page * safe_size < total_count,
+                "has_prev": safe_page > 1,
+            },
+        },
+    }
+
+
+@router.get("/playlists/{playlist_id}")
+async def get_saved_playlist_detail(playlist_id: str, request: Request) -> dict[str, Any]:
+    """Retrieves persistent playlist metadata and per-track history for session owner."""
+    session_id, _ = get_or_create_session_id(request)
+    with get_db_read() as conn:
+        playlist = get_playlist_history_by_id(conn, playlist_id, session_id=session_id)
+        if not playlist:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": ErrorCode.JOB_NOT_FOUND.value, "message": "Playlist not found"},
+            )
+        tracks = get_playlist_track_history(conn, playlist_id, session_id=session_id)
+
+    clean_pl = dict(playlist)
+    clean_pl.pop("archive_path", None)
+    clean_tracks = []
+    for t in tracks:
+        t_dict = dict(t)
+        t_dict["has_local_file"] = _check_file_availability(t_dict.pop("file_path", None))
+        if t_dict.get("error_message"):
+            t_dict["error_message"] = _sanitize_error_message(t_dict["error_message"])
+        clean_tracks.append(t_dict)
+
+    clean_pl["tracks"] = clean_tracks
+    return {"status": "success", "data": clean_pl}
 
 
 @router.get("/profiles")

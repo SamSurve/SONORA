@@ -1282,6 +1282,9 @@
               )
               .map((t) => ({
                 index: t.index,
+                id: t.id || null,
+                url: t.url || null,
+                artist: t.artist || null,
                 title:
                   (context.playlistTrackOverrides[t.index] &&
                     context.playlistTrackOverrides[t.index].title) ||

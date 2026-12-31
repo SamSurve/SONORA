@@ -45,12 +45,14 @@ from app.db.repository import (
     ACTIVE_JOB_STATUSES,
     TERMINAL_JOB_STATUSES,
     add_track_to_job,
+    build_stable_track_key,
     count_active_jobs_for_session,
     count_queued_jobs,
     create_job,
     decrement_track_retry_count,
     delete_job_record,
     delete_terminal_jobs_by_ids,
+    detect_playlist_source,
     fail_unfinished_tracks_for_job,
     get_active_job_ids,
     get_job,
@@ -64,6 +66,8 @@ from app.db.repository import (
     list_terminal_jobs_for_session,
     update_job_status,
     update_track_status,
+    upsert_playlist_history,
+    upsert_playlist_track_history,
 )
 from app.engine.archive_packager import (
     cleanup_stale_archive_temps,
@@ -662,6 +666,97 @@ class JobManager:
                 self._sse_connections_by_session.pop(session_key, None)
             else:
                 self._sse_connections_by_session[session_key] = current - 1
+
+    @staticmethod
+    def _record_playlist_history_locked(
+        *,
+        conn: sqlite3.Connection,
+        session_id: str,
+        job_id: str,
+        url: str,
+        title: str | None,
+        uploader: str | None,
+        thumbnail_url: str | None,
+        archive_path: str | None,
+        raw_info: dict[str, Any] | None = None,
+    ) -> None:
+        """Persists playlist & per-track download history after successful completion."""
+        if not isinstance(session_id, str) or not session_id.strip():
+            return
+        info_dict = raw_info or {}
+        platform, source_pid, canonical_url = detect_playlist_source(
+            url, raw_id=str(info_dict.get("id") or "") or None
+        )
+        now_iso = datetime.now(UTC).isoformat()
+        pl_row = upsert_playlist_history(
+            conn,
+            session_id=session_id.strip(),
+            platform=platform,
+            source_playlist_id=source_pid,
+            canonical_url=canonical_url,
+            title=title,
+            uploader=uploader,
+            thumbnail_url=thumbnail_url,
+            last_job_id=job_id,
+            archive_path=archive_path,
+            synced_at=now_iso,
+            downloaded_at=now_iso,
+        )
+        entry_by_index: dict[int, dict[str, Any]] = {}
+        for pos, entry in enumerate(info_dict.get("entries") or [], start=1):
+            if not isinstance(entry, dict):
+                continue
+            raw_idx = entry.get("playlist_index")
+            e_idx = int(raw_idx) if isinstance(raw_idx, int) and raw_idx >= 1 else pos
+            entry_by_index[e_idx] = entry
+
+        for t_row in get_tracks_for_job(conn, job_id):
+            t_idx = int(t_row["track_index"])
+            entry = entry_by_index.get(t_idx, {})
+            src_id = (
+                t_row.get("source_track_id")
+                or (str(entry["id"]).strip() if entry.get("id") else None)
+            )
+            t_url = (
+                t_row.get("track_url")
+                or entry.get("webpage_url")
+                or entry.get("url")
+            )
+            t_artist = (
+                t_row.get("artist")
+                or entry.get("artist")
+                or entry.get("uploader")
+                or uploader
+            )
+            t_title = str(t_row.get("track_title") or entry.get("title") or f"Track {t_idx}")
+            t_dur = int(t_row.get("duration") or entry.get("duration") or 0)
+            t_key = build_stable_track_key(
+                platform,
+                source_track_id=src_id,
+                track_url=t_url,
+                title=t_title,
+                artist=t_artist,
+                duration_seconds=t_dur,
+            )
+            t_status = "completed" if t_row["status"] == TrackStatus.COMPLETED.value else "failed"
+            upsert_playlist_track_history(
+                conn,
+                playlist_id=str(pl_row["id"]),
+                source_track_id=src_id,
+                track_key=t_key,
+                track_url=t_url,
+                track_index=t_idx,
+                title=t_title,
+                artist=t_artist,
+                duration_seconds=t_dur,
+                status=t_status,
+                file_path=archive_path if t_status == "completed" else None,
+                error_message=t_row.get("error_message"),
+                last_job_id=job_id,
+                seen_at=now_iso,
+                downloaded_at=now_iso if t_status == "completed" else None,
+                is_present_online=True,
+            )
 
     @staticmethod
     def _has_valid_completed_artifact(file_path_str: str | None) -> bool:
@@ -1416,6 +1511,21 @@ class JobManager:
                             track_index=t_idx,
                             track_title=t_title,
                             duration=t_dur,
+                            source_track_id=(
+                                str(t_meta["id"]).strip()
+                                if t_meta.get("id")
+                                else None
+                            ),
+                            track_url=(
+                                str(t_meta["url"]).strip()
+                                if t_meta.get("url")
+                                else None
+                            ),
+                            artist=(
+                                strip_control_characters(str(t_meta["artist"]))
+                                if t_meta.get("artist")
+                                else None
+                            ),
                         )
                 if normalized_estimate and normalized_estimate > 0:
                     self._active_estimated_bytes[job_id] = normalized_estimate
@@ -2761,6 +2871,18 @@ class JobManager:
                     media_type=final_media_type,
                     error_message=partial_failure_note,
                 )
+                if is_playlist and session_id:
+                    self._record_playlist_history_locked(
+                        conn=conn,
+                        session_id=session_id,
+                        job_id=job_id,
+                        url=url,
+                        title=media_title,
+                        uploader=final_job_artist,
+                        thumbnail_url=info.get("thumbnail"),
+                        archive_path=str(final_delivery_path),
+                        raw_info=info,
+                    )
             self._active_estimated_bytes.pop(job_id, None)
 
         context.emit(
@@ -3255,6 +3377,18 @@ class JobManager:
                         total_bytes=total_size,
                         error_message=note,
                     )
+                    if session_id and bool(job.get("is_playlist", 1)):
+                        self._record_playlist_history_locked(
+                            conn=conn,
+                            session_id=session_id,
+                            job_id=job_id,
+                            url=str(job["url"]),
+                            title=str(job.get("title") or final_title),
+                            uploader=str(job.get("artist") or final_artist),
+                            thumbnail_url=info.get("thumbnail"),
+                            archive_path=str(final_delivery_path),
+                            raw_info=info,
+                        )
 
             self.circuit_breaker.record_success()
             cb_outcome_recorded = True

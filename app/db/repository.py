@@ -5,8 +5,10 @@ core CRUD operations for Phase 1 and subsequent phases.
 """
 
 import sqlite3
+import uuid
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 from app.core.constants import classify_media_type
 from app.core.security import escape_like_pattern
@@ -64,6 +66,9 @@ CREATE TABLE IF NOT EXISTS tracks (
     status TEXT NOT NULL DEFAULT 'pending',
     error_message TEXT,
     retry_count INTEGER NOT NULL DEFAULT 0,
+    source_track_id TEXT,
+    track_url TEXT,
+    artist TEXT,
     FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE,
     UNIQUE(job_id, track_index)
 );
@@ -81,6 +86,51 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS playlists (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    source_playlist_id TEXT NOT NULL,
+    canonical_url TEXT NOT NULL,
+    title TEXT,
+    uploader TEXT,
+    thumbnail_url TEXT,
+    last_job_id TEXT,
+    archive_path TEXT,
+    last_synced_at TEXT,
+    last_downloaded_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(session_id, platform, source_playlist_id)
+);
+CREATE INDEX IF NOT EXISTS idx_playlists_session ON playlists(session_id);
+CREATE INDEX IF NOT EXISTS idx_playlists_lookup
+    ON playlists(session_id, platform, source_playlist_id);
+
+CREATE TABLE IF NOT EXISTS playlist_tracks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    playlist_id TEXT NOT NULL,
+    source_track_id TEXT,
+    track_key TEXT NOT NULL,
+    track_url TEXT,
+    track_index INTEGER,
+    title TEXT NOT NULL,
+    artist TEXT,
+    duration_seconds INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending',
+    file_path TEXT,
+    error_message TEXT,
+    last_job_id TEXT,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    downloaded_at TEXT,
+    is_present_online INTEGER NOT NULL DEFAULT 1,
+    FOREIGN KEY (playlist_id) REFERENCES playlists(id) ON DELETE CASCADE,
+    UNIQUE(playlist_id, track_key)
+);
+CREATE INDEX IF NOT EXISTS idx_playlist_tracks_playlist ON playlist_tracks(playlist_id);
+CREATE INDEX IF NOT EXISTS idx_playlist_tracks_status ON playlist_tracks(playlist_id, status);
 """
 
 
@@ -136,6 +186,12 @@ def init_db(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE tracks ADD COLUMN error_message TEXT;")
     if "retry_count" not in track_columns:
         conn.execute("ALTER TABLE tracks ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;")
+    if "source_track_id" not in track_columns:
+        conn.execute("ALTER TABLE tracks ADD COLUMN source_track_id TEXT;")
+    if "track_url" not in track_columns:
+        conn.execute("ALTER TABLE tracks ADD COLUMN track_url TEXT;")
+    if "artist" not in track_columns:
+        conn.execute("ALTER TABLE tracks ADD COLUMN artist TEXT;")
 
     # Ensure indexes exist on legacy databases
     conn.execute(
@@ -153,6 +209,20 @@ def init_db(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_jobs_status_expires ON jobs(status, expires_at);"
     )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_playlists_session ON playlists(session_id);")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_playlists_lookup "
+        "ON playlists(session_id, platform, source_playlist_id);"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_playlist_tracks_playlist ON playlist_tracks(playlist_id);"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_playlist_tracks_status "
+        "ON playlist_tracks(playlist_id, status);"
+    )
+
+    backfill_playlist_history_from_jobs(conn)
 
 
 def create_job(
@@ -365,18 +435,37 @@ def add_track_to_job(
     track_index: int,
     track_title: str,
     duration: int = 0,
+    source_track_id: str | None = None,
+    track_url: str | None = None,
+    artist: str | None = None,
 ) -> int:
     """Inserts or updates an individual track entry linked to a playlist job (HIGH-05)."""
+    clean_sid = (
+        source_track_id.strip()
+        if isinstance(source_track_id, str) and source_track_id.strip()
+        else None
+    )
+    clean_url = track_url.strip() if isinstance(track_url, str) and track_url.strip() else None
+    clean_artist = artist.strip() if isinstance(artist, str) and artist.strip() else None
     query = """
-    INSERT INTO tracks (job_id, track_index, track_title, duration, status, error_message)
-    VALUES (?, ?, ?, ?, 'pending', NULL)
+    INSERT INTO tracks (
+        job_id, track_index, track_title, duration, status, error_message,
+        source_track_id, track_url, artist
+    )
+    VALUES (?, ?, ?, ?, 'pending', NULL, ?, ?, ?)
     ON CONFLICT(job_id, track_index) DO UPDATE SET
         track_title = excluded.track_title,
         duration = excluded.duration,
         status = 'pending',
-        error_message = NULL
+        error_message = NULL,
+        source_track_id = COALESCE(excluded.source_track_id, tracks.source_track_id),
+        track_url = COALESCE(excluded.track_url, tracks.track_url),
+        artist = COALESCE(excluded.artist, tracks.artist)
     """
-    cursor = conn.execute(query, (job_id, track_index, track_title, duration))
+    cursor = conn.execute(
+        query,
+        (job_id, track_index, track_title, duration, clean_sid, clean_url, clean_artist),
+    )
     return cursor.lastrowid or 0
 
 
@@ -871,3 +960,459 @@ def delete_terminal_jobs_by_ids(
         if delete_job_record(conn, job_id, session_id=session_id):
             deleted_ids.append(job_id)
     return deleted_ids
+
+
+_TRANSIENT_QUERY_PARAMS = frozenset({"si", "feature", "pp", "list", "index", "start_radio"})
+
+
+def detect_playlist_source(
+    url: str, raw_id: str | None = None
+) -> tuple[str, str, str]:
+    """Derives canonical (platform, source_playlist_id, canonical_url) for a playlist URL."""
+    cleaned_url = (url or "").strip()
+    parsed = urlparse(cleaned_url)
+    host = (parsed.hostname or "").lower()
+    path = (parsed.path or "").strip()
+    qs = parse_qs(parsed.query or "")
+
+    if "youtube.com" in host or "youtu.be" in host:
+        list_vals = qs.get("list")
+        if list_vals and list_vals[0].strip():
+            pid = list_vals[0].strip()
+            yt_host = "music.youtube.com" if "music." in host else "www.youtube.com"
+            canonical = f"https://{yt_host}/playlist?list={pid}"
+            return "youtube", pid, canonical
+        if "music.youtube.com" in host and path.lower().startswith("/browse/vl"):
+            pid = path.split("/")[-1].strip()
+            return "youtube", pid, f"https://music.youtube.com/browse/{pid}"
+        fallback_id = (raw_id or "").strip() or path.strip("/") or cleaned_url
+        return "youtube", fallback_id, cleaned_url
+
+    if "soundcloud.com" in host:
+        norm_path = path.rstrip("/").lower()
+        pid = (raw_id or "").strip() or norm_path
+        canon = urlunparse((parsed.scheme or "https", host, path.rstrip("/"), "", "", ""))
+        return "soundcloud", pid, canon
+
+    if "bandcamp.com" in host:
+        norm_path = path.rstrip("/").lower()
+        pid = (raw_id or "").strip() or f"{host}{norm_path}"
+        canon = urlunparse((parsed.scheme or "https", host, path.rstrip("/"), "", "", ""))
+        return "bandcamp", pid, canon
+
+    clean_qs = {
+        k: v
+        for k, v in qs.items()
+        if not k.lower().startswith("utm_") and k.lower() not in _TRANSIENT_QUERY_PARAMS
+    }
+    canon_query = urlencode(sorted((k, v[0]) for k, v in clean_qs.items() if v))
+    canonical_url = urlunparse(
+        (parsed.scheme or "https", host, path.rstrip("/"), "", canon_query, "")
+    )
+    pid = (raw_id or "").strip() or canonical_url or cleaned_url
+    return "generic", pid, canonical_url or cleaned_url
+
+
+def _normalize_track_url(track_url: str) -> str:
+    parsed = urlparse(track_url.strip())
+    host = (parsed.hostname or "").lower()
+    qs = parse_qs(parsed.query or "")
+    if ("youtube.com" in host or "youtu.be" in host) and qs.get("v"):
+        return f"youtube:v={qs['v'][0].strip()}"
+    if "youtu.be" in host and parsed.path.strip("/"):
+        return f"youtube:v={parsed.path.strip('/')}"
+    clean_qs = {
+        k: v
+        for k, v in qs.items()
+        if not k.lower().startswith("utm_") and k.lower() not in _TRANSIENT_QUERY_PARAMS
+    }
+    canon_query = urlencode(sorted((k, v[0]) for k, v in clean_qs.items() if v))
+    return urlunparse(
+        (parsed.scheme or "https", host, parsed.path.rstrip("/"), "", canon_query, "")
+    )
+
+
+def build_stable_track_key(
+    platform: str,
+    source_track_id: str | None = None,
+    track_url: str | None = None,
+    title: str = "",
+    artist: str | None = None,
+    duration_seconds: int = 0,
+) -> str:
+    """Builds a deterministic matching key preferring ID, then URL, then metadata."""
+    clean_id = source_track_id.strip() if isinstance(source_track_id, str) else ""
+    if clean_id:
+        return f"id:{platform}:{clean_id}"
+    clean_url = track_url.strip() if isinstance(track_url, str) else ""
+    if clean_url:
+        return f"url:{_normalize_track_url(clean_url)}"
+    norm_title = " ".join((title or "").strip().lower().split())
+    norm_artist = " ".join((artist or "").strip().lower().split())
+    dur = max(0, int(duration_seconds or 0))
+    return f"meta:{norm_title}|{norm_artist}|{dur}"
+
+
+def get_playlist_history_by_source(
+    conn: sqlite3.Connection,
+    session_id: str,
+    platform: str,
+    source_playlist_id: str,
+) -> dict[str, Any] | None:
+    """Fetches a persistent playlist record by (session_id, platform, source_playlist_id)."""
+    if not isinstance(session_id, str) or not session_id.strip():
+        return None
+    row = conn.execute(
+        """
+        SELECT * FROM playlists
+        WHERE session_id = ? AND platform = ? AND source_playlist_id = ?
+        """,
+        (session_id.strip(), platform, source_playlist_id),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def get_playlist_history_by_id(
+    conn: sqlite3.Connection,
+    playlist_id: str,
+    session_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Fetches a persistent playlist record by ID, optionally scoped by session_id."""
+    if session_id is not None:
+        if not isinstance(session_id, str) or not session_id.strip():
+            return None
+        row = conn.execute(
+            "SELECT * FROM playlists WHERE id = ? AND session_id = ?",
+            (playlist_id, session_id.strip()),
+        ).fetchone()
+    else:
+        row = conn.execute("SELECT * FROM playlists WHERE id = ?", (playlist_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_playlist_history(
+    conn: sqlite3.Connection,
+    session_id: str,
+    limit: int = 50,
+    offset: int = 0,
+) -> tuple[list[dict[str, Any]], int]:
+    """Lists persistent playlists for a session along with track status aggregates."""
+    if not isinstance(session_id, str) or not session_id.strip():
+        return [], 0
+    clean_sid = session_id.strip()
+    total = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM playlists WHERE session_id = ?", (clean_sid,)
+        ).fetchone()[0]
+    )
+    rows = conn.execute(
+        """
+        SELECT
+            p.*,
+            COUNT(pt.id) AS total_known_tracks,
+            SUM(CASE WHEN pt.status = 'completed' THEN 1 ELSE 0 END) AS downloaded_count,
+            SUM(CASE WHEN pt.status = 'failed' THEN 1 ELSE 0 END) AS failed_count,
+            SUM(CASE WHEN pt.is_present_online = 1 THEN 1 ELSE 0 END) AS online_count
+        FROM playlists p
+        LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
+        WHERE p.session_id = ?
+        GROUP BY p.id
+        ORDER BY p.updated_at DESC, p.rowid DESC
+        LIMIT ? OFFSET ?
+        """,
+        (clean_sid, limit, offset),
+    ).fetchall()
+    return [dict(r) for r in rows], total
+
+
+def get_playlist_track_history(
+    conn: sqlite3.Connection,
+    playlist_id: str,
+    session_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Returns persistent track history for a playlist ordered by track_index/id."""
+    if session_id is not None:
+        if not isinstance(session_id, str) or not session_id.strip():
+            return []
+        rows = conn.execute(
+            """
+            SELECT pt.*
+            FROM playlist_tracks pt
+            INNER JOIN playlists p ON p.id = pt.playlist_id
+            WHERE pt.playlist_id = ? AND p.session_id = ?
+            ORDER BY COALESCE(pt.track_index, 999999) ASC, pt.id ASC
+            """,
+            (playlist_id, session_id.strip()),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT * FROM playlist_tracks
+            WHERE playlist_id = ?
+            ORDER BY COALESCE(track_index, 999999) ASC, id ASC
+            """,
+            (playlist_id,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def upsert_playlist_history(
+    conn: sqlite3.Connection,
+    *,
+    session_id: str,
+    platform: str,
+    source_playlist_id: str,
+    canonical_url: str,
+    title: str | None = None,
+    uploader: str | None = None,
+    thumbnail_url: str | None = None,
+    last_job_id: str | None = None,
+    archive_path: str | None = None,
+    synced_at: str | None = None,
+    downloaded_at: str | None = None,
+) -> dict[str, Any]:
+    """Creates or updates a persistent playlist history row."""
+    now_iso = datetime.now(UTC).isoformat()
+    existing = get_playlist_history_by_source(conn, session_id, platform, source_playlist_id)
+    if existing:
+        playlist_id = str(existing["id"])
+        conn.execute(
+            """
+            UPDATE playlists
+            SET canonical_url = COALESCE(NULLIF(?, ''), canonical_url),
+                title = COALESCE(NULLIF(?, ''), title),
+                uploader = COALESCE(NULLIF(?, ''), uploader),
+                thumbnail_url = COALESCE(NULLIF(?, ''), thumbnail_url),
+                last_job_id = COALESCE(?, last_job_id),
+                archive_path = COALESCE(?, archive_path),
+                last_synced_at = COALESCE(?, last_synced_at),
+                last_downloaded_at = COALESCE(?, last_downloaded_at),
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                canonical_url,
+                title or "",
+                uploader or "",
+                thumbnail_url or "",
+                last_job_id,
+                archive_path,
+                synced_at,
+                downloaded_at,
+                now_iso,
+                playlist_id,
+            ),
+        )
+    else:
+        playlist_id = str(uuid.uuid4())
+        conn.execute(
+            """
+            INSERT INTO playlists (
+                id, session_id, platform, source_playlist_id, canonical_url,
+                title, uploader, thumbnail_url, last_job_id, archive_path,
+                last_synced_at, last_downloaded_at, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                playlist_id,
+                session_id.strip(),
+                platform,
+                source_playlist_id,
+                canonical_url,
+                title,
+                uploader,
+                thumbnail_url,
+                last_job_id,
+                archive_path,
+                synced_at or now_iso,
+                downloaded_at,
+                now_iso,
+                now_iso,
+            ),
+        )
+    return get_playlist_history_by_id(conn, playlist_id)  # type: ignore[return-value]
+
+
+def upsert_playlist_track_history(
+    conn: sqlite3.Connection,
+    *,
+    playlist_id: str,
+    source_track_id: str | None,
+    track_key: str,
+    track_url: str | None,
+    track_index: int | None,
+    title: str,
+    artist: str | None,
+    duration_seconds: int,
+    status: str,
+    file_path: str | None = None,
+    error_message: str | None = None,
+    last_job_id: str | None = None,
+    seen_at: str | None = None,
+    downloaded_at: str | None = None,
+    is_present_online: bool = True,
+) -> None:
+    """Upserts a track into persistent playlist history without losing completed downloads."""
+    now_iso = seen_at or datetime.now(UTC).isoformat()
+    clean_sid = (
+        source_track_id.strip()
+        if isinstance(source_track_id, str) and source_track_id.strip()
+        else None
+    )
+    clean_url = track_url.strip() if isinstance(track_url, str) and track_url.strip() else None
+    clean_artist = artist.strip() if isinstance(artist, str) and artist.strip() else None
+    present_flag = 1 if is_present_online else 0
+
+    existing = conn.execute(
+        "SELECT * FROM playlist_tracks WHERE playlist_id = ? AND track_key = ?",
+        (playlist_id, track_key),
+    ).fetchone()
+
+    if existing:
+        existing_status = existing["status"]
+        # Never overwrite an already-completed track back to pending/failed
+        final_status = (
+            "completed"
+            if (existing_status == "completed" and status != "completed")
+            else status
+        )
+        final_error = (
+            "" if final_status == "completed" else (error_message or existing["error_message"])
+        )
+        final_downloaded_at = (
+            downloaded_at or existing["downloaded_at"]
+            if final_status == "completed"
+            else existing["downloaded_at"]
+        )
+        conn.execute(
+            """
+            UPDATE playlist_tracks
+            SET source_track_id = COALESCE(?, source_track_id),
+                track_url = COALESCE(?, track_url),
+                track_index = COALESCE(?, track_index),
+                title = COALESCE(NULLIF(?, ''), title),
+                artist = COALESCE(?, artist),
+                duration_seconds = CASE WHEN ? > 0 THEN ? ELSE duration_seconds END,
+                status = ?,
+                file_path = COALESCE(?, file_path),
+                error_message = ?,
+                last_job_id = COALESCE(?, last_job_id),
+                last_seen_at = ?,
+                downloaded_at = ?,
+                is_present_online = ?
+            WHERE id = ?
+            """,
+            (
+                clean_sid,
+                clean_url,
+                track_index,
+                title,
+                clean_artist,
+                duration_seconds,
+                duration_seconds,
+                final_status,
+                file_path,
+                final_error,
+                last_job_id,
+                now_iso,
+                final_downloaded_at,
+                present_flag,
+                existing["id"],
+            ),
+        )
+    else:
+        conn.execute(
+            """
+            INSERT INTO playlist_tracks (
+                playlist_id, source_track_id, track_key, track_url, track_index,
+                title, artist, duration_seconds, status, file_path, error_message,
+                last_job_id, first_seen_at, last_seen_at, downloaded_at, is_present_online
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                playlist_id,
+                clean_sid,
+                track_key,
+                clean_url,
+                track_index,
+                title or f"Track {track_index or 1}",
+                clean_artist,
+                max(0, int(duration_seconds or 0)),
+                status,
+                file_path,
+                error_message,
+                last_job_id,
+                now_iso,
+                now_iso,
+                downloaded_at if status == "completed" else None,
+                present_flag,
+            ),
+        )
+
+
+def backfill_playlist_history_from_jobs(conn: sqlite3.Connection) -> int:
+    """Safely migrates legacy completed playlist jobs into persistent playlists/playlist_tracks."""
+    rows = conn.execute(
+        """
+        SELECT * FROM jobs
+        WHERE is_playlist = 1
+          AND status = 'completed'
+          AND session_id IS NOT NULL
+          AND TRIM(session_id) != ''
+        ORDER BY created_at ASC
+        """
+    ).fetchall()
+    migrated = 0
+    for job in rows:
+        sid = str(job["session_id"]).strip()
+        platform, source_pid, canonical_url = detect_playlist_source(str(job["url"]))
+        existing = get_playlist_history_by_source(conn, sid, platform, source_pid)
+        if existing is not None:
+            continue
+        pl = upsert_playlist_history(
+            conn,
+            session_id=sid,
+            platform=platform,
+            source_playlist_id=source_pid,
+            canonical_url=canonical_url,
+            title=job["title"],
+            uploader=job["artist"],
+            last_job_id=str(job["id"]),
+            archive_path=job["file_path"],
+            synced_at=job["completed_at"] or job["created_at"],
+            downloaded_at=job["completed_at"] or job["created_at"],
+        )
+        track_rows = get_tracks_for_job(conn, str(job["id"]))
+        for t in track_rows:
+            t_key = build_stable_track_key(
+                platform,
+                source_track_id=t.get("source_track_id"),
+                track_url=t.get("track_url"),
+                title=str(t.get("track_title") or ""),
+                artist=t.get("artist") or job["artist"],
+                duration_seconds=int(t.get("duration") or 0),
+            )
+            t_status = "completed" if t["status"] == "completed" else "failed"
+            upsert_playlist_track_history(
+                conn,
+                playlist_id=pl["id"],
+                source_track_id=t.get("source_track_id"),
+                track_key=t_key,
+                track_url=t.get("track_url"),
+                track_index=int(t["track_index"]),
+                title=str(t["track_title"]),
+                artist=t.get("artist") or job["artist"],
+                duration_seconds=int(t.get("duration") or 0),
+                status=t_status,
+                file_path=job["file_path"] if t_status == "completed" else None,
+                error_message=t.get("error_message"),
+                last_job_id=str(job["id"]),
+                seen_at=job["completed_at"] or job["created_at"],
+                downloaded_at=(job["completed_at"] or job["created_at"])
+                if t_status == "completed"
+                else None,
+            )
+        migrated += 1
+    return migrated
