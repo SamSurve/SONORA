@@ -11,8 +11,10 @@ Verifies:
 """
 
 import json
+import time
+import zipfile
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -210,3 +212,132 @@ class TestM25SSEFallbackAndFrontend:
         assert 'id="dl-tracks-progress"' in html
         assert "dl-tracks-progress" in js
         assert "renderLiveTrackStatuses" in js
+
+
+class TestEndToEndPlaylistFlow:
+    """Verifies paste -> metadata -> download -> partial retry -> organized ZIP flow."""
+
+    def test_paste_playlist_link_complete_flow_with_dedup_and_artwork(
+        self, monkeypatch, mock_public_dns
+    ) -> None:
+        from app.core.config import settings
+
+        pl_url = "https://music.youtube.com/playlist?list=PL_E2E_COMPLETE"
+        raw_meta = {
+            "_type": "playlist",
+            "id": "PL_E2E_COMPLETE",
+            "title": "Roadtrip Mix",
+            "uploader": "DJ Sonora",
+            "playlist_count": 3,
+            "entries": [
+                {"id": "t1", "title": "Opening", "duration": 100, "playlist_index": 1},
+                None,  # Unavailable entry
+                {"id": "t3", "title": "Finale", "duration": 150, "playlist_index": 3},
+            ],
+        }
+
+        tagged_calls: list[dict[str, object]] = []
+
+        def fake_tag(**kwargs):
+            tagged_calls.append(kwargs)
+            return True
+
+        def fake_exec(
+            job_id, url, temp_dir, selected_indices=None, progress_callback=None, **kwargs
+        ):
+            if selected_indices == [1, 3]:
+                (temp_dir / "001 - Opening.mp3").write_bytes(b"ID3one")
+                (temp_dir / "001 - Opening.jpg").write_bytes(b"\xff\xd8\xff\xe0art")
+                if progress_callback:
+                    progress_callback(
+                        ProgressEvent(
+                            job_id=job_id,
+                            stage="downloading",
+                            percent=50.0,
+                            speed_bytes=1024.0,
+                            eta_seconds=1,
+                            current_track="Opening",
+                            track_index=1,
+                            total_tracks=2,
+                        )
+                    )
+                return {
+                    "title": "Roadtrip Mix",
+                    "uploader": "DJ Sonora",
+                    "entries": [
+                        {"playlist_index": 1, "title": "Opening", "duration": 100},
+                        None,
+                    ],
+                }
+            assert selected_indices == [3]
+            (temp_dir / "003 - Finale.mp3").write_bytes(b"ID3three")
+            return {
+                "title": "Roadtrip Mix",
+                "uploader": "DJ Sonora",
+                "entries": [{"playlist_index": 3, "title": "Finale", "duration": 150}],
+            }
+
+        monkeypatch.setattr("app.services.job_manager.execute_download", fake_exec)
+        monkeypatch.setattr("app.services.job_manager.tag_audio_file", fake_tag)
+
+        with patch("app.services.metadata_service.extract_media_info", return_value=raw_meta):
+            meta_res = client.post(
+                "/api/v1/metadata",
+                json={"url": pl_url, "is_playlist": False},
+            )
+        assert meta_res.status_code == 200
+        meta = meta_res.json()["data"]
+        assert meta["is_playlist"] is True
+        assert [t["index"] for t in meta["tracks"]] == [1, 3]
+        assert meta["unavailable_count"] == 1
+
+        sub_res = client.post(
+            "/api/v1/jobs",
+            json={
+                "url": pl_url,
+                "is_playlist": True,
+                "selected_indices": [1, 3, 1],
+                "title": meta["title"],
+                "tracks": meta["tracks"],
+            },
+        )
+        assert sub_res.status_code == 201
+        job_id = sub_res.json()["data"]["job_id"]
+
+        deadline = time.time() + 10
+        detail = None
+        while time.time() < deadline:
+            r = client.get(f"/api/v1/jobs/{job_id}")
+            detail = r.json()["data"]
+            if detail["status"] in ("completed", "failed", "cancelled"):
+                break
+            time.sleep(0.05)
+
+        assert detail is not None
+        assert detail["status"] == "completed"
+        assert detail["total_tracks"] == 2
+        assert detail["succeeded_tracks"] == 1
+        assert detail["failed_tracks"] == 1
+        assert any(c.get("artwork_path") is not None for c in tagged_calls)
+
+        retry_res = client.post(f"/api/v1/jobs/{job_id}/tracks/3/retry")
+        assert retry_res.status_code == 200
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            r = client.get(f"/api/v1/jobs/{job_id}")
+            detail = r.json()["data"]
+            if detail["status"] in ("completed", "failed", "cancelled"):
+                break
+            time.sleep(0.05)
+
+        assert detail["status"] == "completed"
+        assert detail["succeeded_tracks"] == 2
+        assert detail["failed_tracks"] == 0
+
+        dl = client.get(f"/api/v1/downloads/{job_id}/file")
+        assert dl.status_code == 200
+        check_zip = settings.TEMP_DIR / "e2e_check.zip"
+        check_zip.write_bytes(dl.content)
+        with zipfile.ZipFile(check_zip, "r") as zf:
+            names = sorted(zf.namelist())
+        assert names == ["001 - Opening.mp3", "003 - Finale.mp3"]

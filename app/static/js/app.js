@@ -900,10 +900,15 @@
       this.src = FALLBACK_ARTWORK_SVG;
     };
 
-    if (data.is_playlist && data.tracks && data.tracks.length > 0) {
-      elements.readyBadge.textContent = `Playlist (${data.tracks.length} tracks)`;
+    if (data.is_playlist) {
+      const availableCount = Array.isArray(data.tracks) ? data.tracks.length : 0;
+      const unavailableCount = Number(data.unavailable_count || 0);
+      elements.readyBadge.textContent =
+        unavailableCount > 0
+          ? `Playlist (${availableCount} tracks, ${unavailableCount} unavailable)`
+          : `Playlist (${availableCount} tracks)`;
       elements.playlistContainer.style.display = 'block';
-      renderPlaylistItems(data.tracks);
+      renderPlaylistItems(Array.isArray(data.tracks) ? data.tracks : []);
     } else {
       elements.readyBadge.textContent = 'Single Track';
       elements.playlistContainer.style.display = 'none';

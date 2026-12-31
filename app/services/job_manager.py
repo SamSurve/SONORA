@@ -1279,6 +1279,23 @@ class JobManager:
             quality_str if resolved_profile_str == DownloadProfile.RAW_VIDEO.value else None
         )
 
+        if is_playlist and selected_indices is not None:
+            selected_indices = list(
+                dict.fromkeys(int(i) for i in selected_indices if int(i) >= 1)
+            )
+        elif is_playlist and selected_indices is None and tracks:
+            derived: list[int] = []
+            for t_item in tracks:
+                if isinstance(t_item, dict) and t_item.get("index") is not None:
+                    try:
+                        val = int(t_item["index"])
+                        if val >= 1:
+                            derived.append(val)
+                    except (TypeError, ValueError):
+                        continue
+            if derived:
+                selected_indices = list(dict.fromkeys(derived))
+
         # Quota enforcement
         if is_playlist and selected_indices and len(selected_indices) > settings.MAX_PLAYLIST_ITEMS:
             msg = (
@@ -2436,6 +2453,7 @@ class JobManager:
             if isinstance(e, dict)
         ]
         succeeded_track_indices: set[int] = set()
+        seen_final_track_nums: set[int] = set()
 
         for idx, src_file in enumerate(sorted(downloaded_media_files), start=1):
             if context.cancel_event.is_set():
@@ -2480,6 +2498,16 @@ class JobManager:
                 succeeded_track_indices.add(track_num)
             else:
                 track_num = idx
+
+            if is_playlist and track_num in seen_final_track_nums:
+                logger.debug(
+                    "Skipping duplicate media artifact for job '%s' track %d: %s",
+                    job_id,
+                    track_num,
+                    src_file.name,
+                )
+                continue
+            seen_final_track_nums.add(track_num)
 
             # Resolve per-track or global metadata overrides
             track_override: MetadataOverride | None = None

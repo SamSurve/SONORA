@@ -467,14 +467,50 @@ def build_ydl_options(
     else:
         outtmpl = str(temp_dir / "%(title).100B.%(ext)s")
 
+    selected_pos_map = (
+        {int(idx): pos for pos, idx in enumerate(selected_indices, start=1)}
+        if is_playlist and selected_indices
+        else {}
+    )
+
+    def _compute_playlist_progress(
+        info_dict: dict[str, Any], track_percent: float
+    ) -> tuple[float, int | None, int | None]:
+        raw_p_idx = info_dict.get("playlist_index")
+        playlist_index = int(raw_p_idx) if isinstance(raw_p_idx, int) and raw_p_idx >= 1 else 1
+        raw_n = info_dict.get("n_entries")
+        n_entries = int(raw_n) if isinstance(raw_n, int) and raw_n >= 1 else 1
+
+        if not is_playlist:
+            return min(100.0, round(track_percent, 1)), None, None
+
+        if selected_pos_map:
+            effective_total = len(selected_pos_map)
+            pos = selected_pos_map.get(playlist_index)
+            if pos is None:
+                pos = min(effective_total, max(1, playlist_index))
+        else:
+            effective_total = n_entries
+            pos = min(effective_total, max(1, playlist_index))
+
+        if effective_total > 1:
+            percent = min(
+                100.0,
+                round(((pos - 1) * 100.0 + track_percent) / effective_total, 1),
+            )
+        else:
+            percent = min(100.0, round(track_percent, 1))
+        return percent, playlist_index, effective_total
+
     def _progress_hook(d: dict[str, Any]) -> None:
         if cancel_event and cancel_event.is_set():
             raise DownloadCancelledException(f"Job '{job_id}' was cancelled by user.")
 
-        if d.get("status") == "downloading":
+        status_val = d.get("status")
+        if status_val in ("downloading", "finished"):
             raw_total = d.get("total_bytes")
             track_downloaded = int(d.get("downloaded_bytes", 0) or 0)
-            if filesize_limit > 0 and (
+            if status_val == "downloading" and filesize_limit > 0 and (
                 track_downloaded > filesize_limit
                 or (isinstance(raw_total, int | float) and raw_total > filesize_limit)
             ):
@@ -489,19 +525,18 @@ def build_ydl_options(
                     reported_total = int(raw_total)
                 elif isinstance(raw_estimate, int | float) and raw_estimate > 0:
                     reported_total = int(raw_estimate)
-                track_total = reported_total or 1
-                track_percent = min(100.0, (track_downloaded / track_total) * 100.0)
+                if status_val == "finished":
+                    track_percent = 100.0
+                    if reported_total and track_downloaded == 0:
+                        track_downloaded = reported_total
+                else:
+                    track_total = reported_total or 1
+                    track_percent = min(100.0, (track_downloaded / track_total) * 100.0)
 
                 info_dict = d.get("info_dict", {}) or {}
-                playlist_index = info_dict.get("playlist_index") or 1
-                n_entries = info_dict.get("n_entries") or 1
-
-                if is_playlist and n_entries > 1:
-                    percent = min(
-                        100.0, round(((playlist_index - 1) * 100.0 + track_percent) / n_entries, 1)
-                    )
-                else:
-                    percent = min(100.0, round(track_percent, 1))
+                percent, playlist_index, effective_total = _compute_playlist_progress(
+                    info_dict, track_percent
+                )
 
                 speed = float(d.get("speed") or 0.0)
                 eta = int(d.get("eta") or 0)
@@ -515,8 +550,8 @@ def build_ydl_options(
                     speed_bytes=speed,
                     eta_seconds=eta,
                     current_track=track_title,
-                    track_index=playlist_index if is_playlist else None,
-                    total_tracks=n_entries if is_playlist else None,
+                    track_index=playlist_index,
+                    total_tracks=effective_total,
                     downloaded_bytes=track_downloaded,
                     total_bytes=reported_total,
                 )
@@ -775,11 +810,17 @@ def build_ydl_options(
     if merge_output_format:
         opts["merge_output_format"] = merge_output_format
 
+    if is_playlist:
+        opts["download_archive"] = str(temp_dir / ".ytdlp_archive.txt")
+
     if is_playlist and selected_indices is not None:
         if len(selected_indices) == 0:
             opts["playlist_items"] = "0"
         else:
-            opts["playlist_items"] = ",".join(str(i) for i in selected_indices)
+            dedup_indices = list(dict.fromkeys(int(i) for i in selected_indices if int(i) >= 1))
+            opts["playlist_items"] = (
+                ",".join(str(i) for i in dedup_indices) if dedup_indices else "0"
+            )
 
     # Optional outbound proxy and cookies configuration (INF-01)
     if settings.YTDLP_PROXY:
