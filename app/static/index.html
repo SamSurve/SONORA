@@ -342,6 +342,29 @@
                 </div>
               </div>
 
+              <!-- Smart Playlist Sync Panel (Shown when an existing playlist is recognized) -->
+              <div id="playlist-sync-panel" class="playlist-sync-panel" style="display: none;" role="region" aria-label="Playlist Sync Summary">
+                <div class="sync-panel-header">
+                  <div class="sync-panel-title-wrap">
+                    <span class="sync-badge">Previously Downloaded</span>
+                    <span id="sync-last-downloaded" class="sync-meta-text"></span>
+                  </div>
+                  <button type="button" id="sync-view-changes-btn" class="btn btn-secondary btn-sm">View Changes</button>
+                </div>
+                <div class="sync-counts-grid">
+                  <div class="sync-stat"><span class="sync-stat-label">Existing</span><strong id="sync-downloaded-count">0</strong></div>
+                  <div class="sync-stat sync-stat-new"><span class="sync-stat-label">New</span><strong id="sync-new-count">0</strong></div>
+                  <div class="sync-stat sync-stat-failed"><span class="sync-stat-label">Failed</span><strong id="sync-failed-count">0</strong></div>
+                  <div class="sync-stat sync-stat-missing" id="sync-missing-stat" style="display: none;"><span class="sync-stat-label">Removed Online</span><strong id="sync-missing-count">0</strong></div>
+                </div>
+                <div id="sync-changes-drawer" class="sync-changes-drawer" style="display: none;" aria-live="polite"></div>
+                <div class="sync-actions-row">
+                  <button type="button" id="sync-download-new-btn" class="btn btn-primary">DOWNLOAD NEW SONGS</button>
+                  <button type="button" id="sync-retry-failed-btn" class="btn btn-secondary" style="display: none;">Retry Failed Tracks</button>
+                  <button type="button" id="sync-download-full-btn" class="btn btn-secondary">Download Full Playlist Again</button>
+                </div>
+              </div>
+
               <!-- Playlist Track Checklist (Hidden for single tracks) -->
               <div id="playlist-checklist-container" class="playlist-checklist-container" style="display: none;">
                 <div class="checklist-header">

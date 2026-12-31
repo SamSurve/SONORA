@@ -862,3 +862,156 @@ class TestRealBrowserE2E:
         assert browser.console_errors == []
         assert browser.http_errors == []
         assert browser.failed_same_origin_requests == []
+
+    def test_commit13_smart_playlist_sync_download_new_songs_in_real_browser(
+        self,
+        live_browser_env: tuple[str, _CDPBrowserSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Commit #13 real-browser E2E: sync download new songs workflow."""
+        base_url, browser = live_browser_env
+        pl_url = "https://www.youtube.com/playlist?list=PLsyncBrowser13"
+
+        playlist_entries = [
+            {
+                "id": "b1",
+                "title": "Browser Sync Track 1",
+                "duration": 120,
+                "url": "https://www.youtube.com/watch?v=b1",
+            },
+            {
+                "id": "b2",
+                "title": "Browser Sync Track 2",
+                "duration": 135,
+                "url": "https://www.youtube.com/watch?v=b2",
+            },
+        ]
+        executed_batches: list[list[int]] = []
+
+        def fake_sync_extract(url: str, is_playlist: bool = False, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "id": "PLsyncBrowser13",
+                "_type": "playlist",
+                "title": "Browser Sync Playlist",
+                "uploader": "Sync Creator",
+                "duration": sum(int(e["duration"]) for e in playlist_entries),
+                "playlist_count": len(playlist_entries),
+                "thumbnail": "",
+                "entries": list(playlist_entries),
+            }
+
+        def fake_sync_exec(
+            job_id: str,
+            url: str,
+            temp_dir: Path,
+            target_format: Any = "mp3_320",
+            is_playlist: bool = False,
+            selected_indices: list[int] | None = None,
+            **kwargs: Any,
+        ) -> dict[str, Any]:
+            chosen = list(selected_indices or [1, 2])
+            executed_batches.append(chosen)
+            for idx in chosen:
+                (temp_dir / f"{idx:03d} - Sync Track {idx}.mp3").write_bytes(_MINIMAL_MP3_BYTES)
+            return {
+                "title": "Browser Sync Playlist",
+                "uploader": "Sync Creator",
+                "entries": [{"playlist_index": idx, "duration": 120} for idx in chosen],
+            }
+
+        monkeypatch.setattr("app.services.metadata_service.extract_media_info", fake_sync_extract)
+        monkeypatch.setattr("app.services.job_manager.execute_download", fake_sync_exec)
+
+        browser.set_viewport(1280, 800)
+        browser.navigate(f"{base_url}/")
+
+        # 1. First visit: brand-new playlist (Sync panel stays hidden) -> download all 2 tracks
+        browser.click('.mode-chip[data-mode="playlist"]')
+        browser.fill("#url-input", pl_url)
+        browser.click("#submit-btn")
+
+        browser.wait_for("document.getElementById('state-ready').classList.contains('active')")
+        browser.wait_for(
+            "document.querySelectorAll('#playlist-items-list .playlist-item-row').length === 2"
+        )
+        assert (
+            browser.eval("getComputedStyle(document.getElementById('playlist-sync-panel')).display")
+            == "none"
+        )
+
+        browser.click("#start-download-btn")
+        browser.wait_for(
+            "document.getElementById('state-completed').classList.contains('active')",
+            timeout=15.0,
+        )
+        assert executed_batches[-1] == [1, 2]
+
+        # 2. Playlist gains 1 new song later -> return and paste the same playlist URL
+        playlist_entries.append(
+            {
+                "id": "b3",
+                "title": "Brand New Song Three",
+                "duration": 150,
+                "url": "https://www.youtube.com/watch?v=b3",
+            }
+        )
+        browser.click("#reset-btn")
+        browser.wait_for("document.getElementById('state-idle').classList.contains('active')")
+        browser.set_viewport(360, 800)
+        browser.click('.mode-chip[data-mode="playlist"]')
+        browser.fill("#url-input", pl_url)
+        browser.click("#submit-btn")
+
+        browser.wait_for("document.getElementById('state-ready').classList.contains('active')")
+        browser.wait_for(
+            "getComputedStyle(document.getElementById('playlist-sync-panel')).display !== 'none'"
+        )
+        assert browser.eval("document.getElementById('sync-downloaded-count').textContent") == "2"
+        assert browser.eval("document.getElementById('sync-new-count').textContent") == "1"
+        btn_text = (
+            browser.eval("document.getElementById('sync-download-new-btn').textContent") or ""
+        )
+        assert "DOWNLOAD NEW SONGS (1)" in btn_text
+        assert browser.eval("document.getElementById('sync-download-new-btn').disabled") is False
+        btn_height = browser.eval(
+            "Math.round(document.getElementById('sync-download-new-btn').getBoundingClientRect().height)"
+        )
+        assert int(btn_height) >= 44
+
+        # View Changes opens drawer safely and preserves 360px no-horizontal-overflow invariant
+        browser.click("#sync-view-changes-btn")
+        browser.wait_for(
+            "getComputedStyle(document.getElementById('sync-changes-drawer')).display !== 'none'"
+        )
+        drawer_text = (
+            browser.eval("document.getElementById('sync-changes-drawer').textContent") or ""
+        )
+        assert "Brand New Song Three" in drawer_text
+        assert browser.eval("document.documentElement.scrollWidth <= window.innerWidth") is True
+
+        # 3. Click DOWNLOAD NEW SONGS -> downloads ONLY track 3
+        browser.click("#sync-download-new-btn")
+        browser.wait_for(
+            "document.getElementById('state-completed').classList.contains('active')",
+            timeout=15.0,
+        )
+        assert executed_batches[-1] == [3]
+
+        # 4. Inspect again -> 3 downloaded, 0 new, DOWNLOAD NEW SONGS disabled
+        browser.click("#reset-btn")
+        browser.wait_for("document.getElementById('state-idle').classList.contains('active')")
+        browser.click('.mode-chip[data-mode="playlist"]')
+        browser.fill("#url-input", pl_url)
+        browser.click("#submit-btn")
+        browser.wait_for("document.getElementById('state-ready').classList.contains('active')")
+        browser.wait_for(
+            "getComputedStyle(document.getElementById('playlist-sync-panel')).display !== 'none'"
+        )
+        assert browser.eval("document.getElementById('sync-downloaded-count').textContent") == "3"
+        assert browser.eval("document.getElementById('sync-new-count').textContent") == "0"
+        assert browser.eval("document.getElementById('sync-download-new-btn').disabled") is True
+
+        assert browser.js_exceptions == []
+        assert browser.console_errors == []
+        assert browser.http_errors == []
+        assert browser.failed_same_origin_requests == []

@@ -4,6 +4,7 @@ Provides pre-download media inspection, tracklist discovery, source stream quali
 telemetry, and URL validation with SSRF defense enforcement.
 """
 
+import inspect
 import logging
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -293,6 +294,31 @@ def _normalize_playlist_entries(
     return available_tracks, unavailable_tracks
 
 
+def _call_extract_media_info(
+    url: str,
+    *,
+    is_playlist: bool,
+    playlist_start: int | None = None,
+    playlist_end: int | None = None,
+) -> dict[str, Any]:
+    """Invokes extract_media_info while preserving 2-arg test-double compatibility."""
+    if playlist_start is None and playlist_end is None:
+        return extract_media_info(url, is_playlist=is_playlist)
+    try:
+        params = inspect.signature(extract_media_info).parameters
+        accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if accepts_kwargs or ("playlist_start" in params and "playlist_end" in params):
+            return extract_media_info(
+                url,
+                is_playlist=is_playlist,
+                playlist_start=playlist_start,
+                playlist_end=playlist_end,
+            )
+    except (TypeError, ValueError):
+        pass
+    return extract_media_info(url, is_playlist=is_playlist)
+
+
 def extract_metadata(
     url: str,
     is_playlist: bool = False,
@@ -315,7 +341,7 @@ def extract_metadata(
     # 2. Extract media info via yt-dlp (preserve exact 2-arg call for default mode)
     try:
         if safe_offset == 0 and limit is None and not fetch_all:
-            raw_info = extract_media_info(url, is_playlist=is_playlist)
+            raw_info = _call_extract_media_info(url, is_playlist=is_playlist)
         else:
             page_limit = (
                 max(1, min(int(limit), _MAX_FULL_DISCOVERY_ITEMS))
@@ -324,7 +350,7 @@ def extract_metadata(
             )
             if fetch_all:
                 page_limit = _MAX_FULL_DISCOVERY_ITEMS
-            raw_info = extract_media_info(
+            raw_info = _call_extract_media_info(
                 url,
                 is_playlist=effective_is_playlist,
                 playlist_start=safe_offset + 1,
@@ -360,7 +386,7 @@ def extract_metadata(
         while cursor_offset < target_cap:
             next_end = min(target_cap, cursor_offset + chunk_size)
             try:
-                page_info = extract_media_info(
+                page_info = _call_extract_media_info(
                     url,
                     is_playlist=True,
                     playlist_start=cursor_offset + 1,

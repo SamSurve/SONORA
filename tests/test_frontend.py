@@ -778,6 +778,55 @@ class TestM40MobileResponsivenessAndAccessibility:
         assert "elements.modalJobFooter.replaceChildren(" in js
         assert "'inline-flex'" in js
         assert (
-            "handleArtworkDropzoneKeydown" in js
-            or "artworkDropzone.addEventListener('keydown'" in js
+            browser_check := (
+                "handleArtworkDropzoneKeydown" in js
+                or "artworkDropzone.addEventListener('keydown'" in js
+            )
         )
+        assert browser_check
+
+    def test_smart_playlist_sync_ui_markup_styles_and_js(self) -> None:
+        """Commit #13 regression: Smart Playlist Sync panel, actions, styles, and pure-DOM JS."""
+        html = client.get("/").text
+        css = client.get("/static/css/styles.css").text
+        js = client.get("/static/js/app.js").text
+
+        # Required HTML elements & clear DOWNLOAD NEW SONGS CTA
+        for element_id in (
+            "playlist-sync-panel",
+            "sync-view-changes-btn",
+            "sync-downloaded-count",
+            "sync-new-count",
+            "sync-failed-count",
+            "sync-missing-stat",
+            "sync-missing-count",
+            "sync-changes-drawer",
+            "sync-download-new-btn",
+            "sync-retry-failed-btn",
+            "sync-download-full-btn",
+        ):
+            assert f'id="{element_id}"' in html, f"Missing Smart Sync element #{element_id}"
+        assert "DOWNLOAD NEW SONGS" in html
+        assert "View Changes" in html
+        assert "Retry Failed Tracks" in html
+        assert "Download Full Playlist Again" in html
+
+        # CSS layout, touch-target height, and sync pills
+        assert ".playlist-sync-panel {" in css
+        assert ".sync-actions-row {" in css
+        assert ".sync-changes-drawer {" in css
+        assert ".track-sync-pill {" in css
+        assert "min-height: 44px;" in css
+
+        # JS integration & pure-DOM safety (no innerHTML in sync rendering)
+        assert "renderPlaylistSyncPanel" in js
+        assert "renderSyncChangesDrawer" in js
+        assert "startSyncDownload" in js
+        assert "/api/v1/playlists/sync" in js
+        assert "/api/v1/playlists/sync/download" in js
+        assert "startSyncDownload('new_only')" in js
+        assert "startSyncDownload('retry_failed')" in js
+        assert "startSyncDownload('full')" in js
+        assert "Already up to date" in js
+        assert "elements.syncChangesDrawer.replaceChildren(" in js
+        assert "innerHTML" not in js

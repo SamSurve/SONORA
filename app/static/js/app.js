@@ -30,6 +30,8 @@
     videoContainer: 'mp4',
     videoResolution: 'best',
     metadata: null,
+    playlistSync: null,
+    syncChangesExpanded: false,
     customArtwork: null,
     activePlaylistTrackIndex: 1,
     playlistTrackOverrides: {},
@@ -99,6 +101,18 @@
     elements.cancelInspectBtn = document.getElementById('cancel-inspect-btn');
 
     elements.playlistContainer = document.getElementById('playlist-checklist-container');
+    elements.playlistSyncPanel = document.getElementById('playlist-sync-panel');
+    elements.syncLastDownloaded = document.getElementById('sync-last-downloaded');
+    elements.syncDownloadedCount = document.getElementById('sync-downloaded-count');
+    elements.syncNewCount = document.getElementById('sync-new-count');
+    elements.syncFailedCount = document.getElementById('sync-failed-count');
+    elements.syncMissingStat = document.getElementById('sync-missing-stat');
+    elements.syncMissingCount = document.getElementById('sync-missing-count');
+    elements.syncViewChangesBtn = document.getElementById('sync-view-changes-btn');
+    elements.syncChangesDrawer = document.getElementById('sync-changes-drawer');
+    elements.syncDownloadNewBtn = document.getElementById('sync-download-new-btn');
+    elements.syncRetryFailedBtn = document.getElementById('sync-retry-failed-btn');
+    elements.syncDownloadFullBtn = document.getElementById('sync-download-full-btn');
     elements.selectedCount = document.getElementById('selected-count');
     elements.totalCount = document.getElementById('total-count');
     elements.selectAllBtn = document.getElementById('select-all-btn');
@@ -817,6 +831,32 @@
       }
 
       context.metadata = json.data;
+      context.playlistSync = null;
+      context.syncChangesExpanded = false;
+
+      if (context.metadata && context.metadata.is_playlist) {
+        try {
+          const syncResp = await fetch('/api/v1/playlists/sync', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url, is_playlist: true, fetch_all: true }),
+            signal: controller.signal,
+          });
+          if (syncResp.ok) {
+            const syncJson = await syncResp.json();
+            if (syncJson && syncJson.data) {
+              context.playlistSync = syncJson.data;
+              if (Array.isArray(syncJson.data.tracks) && syncJson.data.tracks.length > 0) {
+                context.metadata.tracks = syncJson.data.tracks;
+                context.metadata.track_count = syncJson.data.tracks.length;
+              }
+            }
+          }
+        } catch (syncErr) {
+          if (syncErr && syncErr.name === 'AbortError') throw syncErr;
+        }
+      }
+
       renderReadyState();
       setState(States.READY);
     } catch (err) {
@@ -907,15 +947,194 @@
         unavailableCount > 0
           ? `Playlist (${availableCount} tracks, ${unavailableCount} unavailable)`
           : `Playlist (${availableCount} tracks)`;
+      renderPlaylistSyncPanel();
       elements.playlistContainer.style.display = 'block';
       renderPlaylistItems(Array.isArray(data.tracks) ? data.tracks : []);
     } else {
+      if (elements.playlistSyncPanel) {
+        elements.playlistSyncPanel.style.display = 'none';
+      }
       elements.readyBadge.textContent = 'Single Track';
       elements.playlistContainer.style.display = 'none';
       context.selectedTrackIndices = [1];
       if (elements.startDownloadBtn) {
         elements.startDownloadBtn.disabled = false;
         elements.startDownloadBtn.title = '';
+      }
+    }
+  }
+
+  function renderSyncChangesDrawer() {
+    if (!elements.syncChangesDrawer) return;
+    const sync = context.playlistSync;
+    elements.syncChangesDrawer.replaceChildren();
+    if (!sync || !context.syncChangesExpanded) {
+      elements.syncChangesDrawer.style.display = 'none';
+      return;
+    }
+
+    const groups = [
+      { label: 'New Tracks', items: sync.new_tracks || [], badge: 'New' },
+      { label: 'Previously Failed Tracks', items: sync.failed_tracks || [], badge: 'Failed' },
+      {
+        label: 'Removed Online (Local Preserved)',
+        items: sync.missing_online_tracks || [],
+        badge: 'Removed',
+      },
+    ];
+
+    let renderedAny = false;
+    groups.forEach((group) => {
+      if (!group.items.length) return;
+      renderedAny = true;
+      const heading = document.createElement('div');
+      heading.style.fontWeight = '600';
+      heading.style.marginTop = '0.35rem';
+      heading.textContent = `${group.label} (${group.items.length})`;
+      elements.syncChangesDrawer.appendChild(heading);
+
+      group.items.forEach((t) => {
+        const row = document.createElement('div');
+        row.textContent = `[${group.badge}] ${t.index ? `${t.index}. ` : ''}${t.title || 'Untitled Track'}`;
+        elements.syncChangesDrawer.appendChild(row);
+      });
+    });
+
+    if (!renderedAny) {
+      const emptyNote = document.createElement('div');
+      emptyNote.textContent = 'No changes detected — all tracks match your downloaded history.';
+      elements.syncChangesDrawer.appendChild(emptyNote);
+    }
+    elements.syncChangesDrawer.style.display = 'block';
+  }
+
+  function renderPlaylistSyncPanel() {
+    if (!elements.playlistSyncPanel) return;
+    const sync = context.playlistSync;
+    if (!sync || !sync.known_playlist) {
+      elements.playlistSyncPanel.style.display = 'none';
+      return;
+    }
+
+    const summary = sync.summary || {};
+    const downloadedCount = Number(summary.downloaded_count || 0);
+    const newCount = Number(summary.new_count || 0);
+    const failedCount = Number(summary.failed_count || 0);
+    const missingCount = Number(summary.missing_online_count || 0);
+
+    if (elements.syncDownloadedCount) {
+      elements.syncDownloadedCount.textContent = String(downloadedCount);
+    }
+    if (elements.syncNewCount) {
+      elements.syncNewCount.textContent = String(newCount);
+    }
+    if (elements.syncFailedCount) {
+      elements.syncFailedCount.textContent = String(failedCount);
+    }
+    if (elements.syncMissingStat && elements.syncMissingCount) {
+      elements.syncMissingStat.style.display = missingCount > 0 ? 'flex' : 'none';
+      elements.syncMissingCount.textContent = String(missingCount);
+    }
+    if (elements.syncLastDownloaded) {
+      elements.syncLastDownloaded.textContent = sync.last_downloaded_at
+        ? `Last downloaded ${new Date(sync.last_downloaded_at).toLocaleDateString()}`
+        : 'Synced with local history';
+    }
+
+    if (elements.syncDownloadNewBtn) {
+      elements.syncDownloadNewBtn.disabled = newCount === 0;
+      elements.syncDownloadNewBtn.textContent =
+        newCount > 0
+          ? `DOWNLOAD NEW SONGS (${newCount})`
+          : 'DOWNLOAD NEW SONGS (0 New)';
+      elements.syncDownloadNewBtn.onclick = () => startSyncDownload('new_only');
+    }
+    if (elements.syncRetryFailedBtn) {
+      elements.syncRetryFailedBtn.disabled = false;
+      elements.syncRetryFailedBtn.style.display = failedCount > 0 ? 'inline-flex' : 'none';
+      elements.syncRetryFailedBtn.textContent = `Retry Failed Tracks (${failedCount})`;
+      elements.syncRetryFailedBtn.onclick = () => startSyncDownload('retry_failed');
+    }
+    if (elements.syncDownloadFullBtn) {
+      elements.syncDownloadFullBtn.disabled = false;
+      elements.syncDownloadFullBtn.onclick = () => startSyncDownload('full');
+    }
+    if (elements.syncViewChangesBtn) {
+      elements.syncViewChangesBtn.textContent = context.syncChangesExpanded
+        ? 'Hide Changes'
+        : 'View Changes';
+      elements.syncViewChangesBtn.onclick = () => {
+        context.syncChangesExpanded = !context.syncChangesExpanded;
+        elements.syncViewChangesBtn.textContent = context.syncChangesExpanded
+          ? 'Hide Changes'
+          : 'View Changes';
+        renderSyncChangesDrawer();
+      };
+    }
+
+    renderSyncChangesDrawer();
+    elements.playlistSyncPanel.style.display = 'flex';
+  }
+
+  async function startSyncDownload(mode) {
+    if (!context.metadata || context.isSubmittingJob) return;
+    context.isSubmittingJob = true;
+    if (elements.syncDownloadNewBtn) elements.syncDownloadNewBtn.disabled = true;
+    if (elements.syncRetryFailedBtn) elements.syncRetryFailedBtn.disabled = true;
+    if (elements.syncDownloadFullBtn) elements.syncDownloadFullBtn.disabled = true;
+
+    let statusNoteOverride = null;
+    try {
+      const isVideoJob =
+        context.selectedProfile === 'raw_video' ||
+        ['mp4', 'mkv', 'webm'].includes(String(context.targetFormat || '').toLowerCase());
+      const payload = {
+        url: context.metadata.url,
+        mode,
+        format: context.targetFormat,
+        quality: context.quality,
+        profile: context.selectedProfile,
+      };
+      if (isVideoJob) {
+        payload.video_container = context.videoContainer || context.targetFormat || 'mp4';
+        payload.video_resolution =
+          context.videoResolution && context.videoResolution !== 'best'
+            ? `${context.videoResolution}p`
+            : 'best';
+      }
+
+      const resp = await fetch('/api/v1/playlists/sync/download', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = await resp.json();
+      if (!resp.ok) {
+        showError(json.detail?.message || 'Failed to start playlist sync download.');
+        return;
+      }
+      if (json.data && json.data.up_to_date) {
+        statusNoteOverride = 'Already up to date — no duplicate downloads.';
+        return;
+      }
+      if (json.data && json.data.job_id) {
+        context.currentJobId = json.data.job_id;
+        setState(States.DOWNLOADING);
+        startTrackingJob(context.currentJobId, {
+          title: context.metadata.title || 'Playlist Sync',
+          format: payload.format,
+          quality: payload.quality,
+          status: json.data.status || 'queued',
+          queuePosition: json.data.queue_position || null,
+        });
+      }
+    } catch (err) {
+      showError('Network error starting playlist sync download.');
+    } finally {
+      context.isSubmittingJob = false;
+      renderPlaylistSyncPanel();
+      if (statusNoteOverride && elements.syncLastDownloaded) {
+        elements.syncLastDownloaded.textContent = statusNoteOverride;
       }
     }
   }
@@ -972,6 +1191,17 @@
 
       trackBtn.appendChild(trackNum);
       trackBtn.appendChild(trackName);
+      if (track.sync_status === 'new' || track.sync_status === 'downloaded' || track.sync_status === 'failed') {
+        const syncPill = document.createElement('span');
+        syncPill.className = `track-sync-pill sync-${track.sync_status}`;
+        syncPill.textContent =
+          track.sync_status === 'new'
+            ? 'New'
+            : track.sync_status === 'downloaded'
+              ? 'Downloaded'
+              : 'Failed';
+        trackBtn.appendChild(syncPill);
+      }
       trackBtn.appendChild(trackDur);
 
       item.appendChild(checkbox);

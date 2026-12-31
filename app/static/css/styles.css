@@ -1250,6 +1250,115 @@ body {
 }
 
 /* Playlist Checklist Container (HIGH-04) */
+.playlist-sync-panel {
+  background-color: var(--bg-primary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  padding: 0.9rem 1rem;
+  margin-bottom: 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.sync-panel-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.sync-panel-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.sync-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.2rem 0.55rem;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  background-color: var(--bg-elevated, var(--bg-secondary));
+  color: var(--text-primary);
+  border: 1px solid var(--border-color);
+}
+
+.sync-meta-text {
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+}
+
+.sync-counts-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(90px, 1fr));
+  gap: 0.5rem;
+}
+
+.sync-stat {
+  background-color: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm, 6px);
+  padding: 0.45rem 0.6rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.sync-stat-label {
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+}
+
+.sync-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.sync-actions-row .btn {
+  min-height: 44px;
+}
+
+.sync-changes-drawer {
+  background-color: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm, 6px);
+  padding: 0.65rem 0.75rem;
+  max-height: 200px;
+  overflow-y: auto;
+  font-size: 0.82rem;
+}
+
+.track-sync-pill {
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 0.1rem 0.45rem;
+  border-radius: 999px;
+  border: 1px solid var(--border-color);
+  margin-left: 0.4rem;
+  flex-shrink: 0;
+}
+
+.track-sync-pill.sync-new {
+  background-color: rgba(99, 102, 241, 0.18);
+  color: var(--text-primary);
+}
+
+.track-sync-pill.sync-downloaded {
+  background-color: rgba(16, 185, 129, 0.16);
+  color: var(--text-primary);
+}
+
+.track-sync-pill.sync-failed {
+  background-color: rgba(239, 68, 68, 0.18);
+  color: var(--text-primary);
+}
+
 .playlist-checklist-container {
   background-color: var(--bg-primary);
   border: 1px solid var(--border-color);

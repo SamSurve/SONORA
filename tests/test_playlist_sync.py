@@ -355,3 +355,195 @@ class TestSmartPlaylistSyncEngine:
         assert data["summary"]["new_count"] == 1
         assert data["new_tracks"][0]["id"] == "sc_999"
         assert data["downloaded_tracks"][0]["index"] == 2
+
+    def test_sync_download_modes_retry_failed_full_and_repeat_idempotency(
+        self, monkeypatch: pytest.MonkeyPatch, mock_public_dns: None
+    ) -> None:
+        """Commit #13 E2E: retry_failed, full, and repeat new_only idempotency."""
+        pl_url = "https://www.youtube.com/playlist?list=PLsyncModes13"
+        entries = [
+            {"id": "m1", "playlist_index": 1, "title": "Mode Track 1", "duration": 180},
+            {"id": "m2", "playlist_index": 2, "title": "Mode Track 2", "duration": 190},
+            {"id": "m3", "playlist_index": 3, "title": "Mode Track 3", "duration": 200},
+        ]
+        downloaded_calls: list[list[int]] = []
+        fail_track_two = True
+
+        def fake_extract(url: str, is_playlist: bool = False, **kwargs):
+            return {
+                "_type": "playlist",
+                "id": "PLsyncModes13",
+                "title": "Sync Modes Playlist",
+                "uploader": "Modes Artist",
+                "playlist_count": len(entries),
+                "entries": list(entries),
+            }
+
+        def fake_exec(job_id, url, temp_dir, selected_indices=None, **kwargs):
+            chosen = list(selected_indices or [1, 2, 3])
+            downloaded_calls.append(chosen)
+            for idx in chosen:
+                if fail_track_two and idx == 2:
+                    continue
+                (temp_dir / f"{idx:03d} - Mode Track {idx}.mp3").write_bytes(f"ID3m{idx}".encode())
+            return {
+                "title": "Sync Modes Playlist",
+                "uploader": "Modes Artist",
+                "entries": [
+                    {"id": f"m{idx}", "playlist_index": idx, "title": f"Mode Track {idx}"}
+                    for idx in chosen
+                    if not (fail_track_two and idx == 2)
+                ],
+            }
+
+        monkeypatch.setattr("app.services.metadata_service.extract_media_info", fake_extract)
+        monkeypatch.setattr("app.services.job_manager.execute_download", fake_exec)
+        monkeypatch.setattr("app.services.job_manager.tag_audio_file", lambda **kw: True)
+
+        # 1. Initial download: Track 2 fails, Tracks 1 and 3 complete
+        sub = client.post(
+            "/api/v1/jobs",
+            json={
+                "url": pl_url,
+                "is_playlist": True,
+                "selected_indices": [1, 2, 3],
+                "title": "Sync Modes Playlist",
+                "tracks": [
+                    {"index": 1, "id": "m1", "title": "Mode Track 1", "duration_seconds": 180},
+                    {"index": 2, "id": "m2", "title": "Mode Track 2", "duration_seconds": 190},
+                    {"index": 3, "id": "m3", "title": "Mode Track 3", "duration_seconds": 200},
+                ],
+            },
+        )
+        assert sub.status_code == 201
+        _wait_terminal(client, sub.json()["data"]["job_id"])
+
+        # Sync check: 2 downloaded, 1 failed, 0 new
+        sync1 = client.post("/api/v1/playlists/sync", json={"url": pl_url}).json()["data"]
+        assert sync1["summary"]["downloaded_count"] == 2
+        assert sync1["summary"]["failed_count"] == 1
+        assert sync1["summary"]["new_count"] == 0
+
+        # Repeat new_only returns up_to_date=True with no duplicate job
+        noop = client.post(
+            "/api/v1/playlists/sync/download",
+            json={"url": pl_url, "mode": "new_only"},
+        )
+        assert noop.status_code == 200
+        assert noop.json()["data"]["up_to_date"] is True
+        assert noop.json()["data"]["job_id"] is None
+        assert len(downloaded_calls) == 1
+
+        # 2. Retry previously failed tracks -> downloads ONLY [2]
+        fail_track_two = False
+        retry_res = client.post(
+            "/api/v1/playlists/sync/download",
+            json={"url": pl_url, "mode": "retry_failed"},
+        )
+        assert retry_res.status_code == 200
+        retry_data = retry_res.json()["data"]
+        assert retry_data["up_to_date"] is False
+        assert retry_data["target_count"] == 1
+        _wait_terminal(client, retry_data["job_id"])
+        assert downloaded_calls[-1] == [2]
+
+        # Repeat retry_failed -> up_to_date=True, 0 failed left
+        retry_again = client.post(
+            "/api/v1/playlists/sync/download",
+            json={"url": pl_url, "mode": "retry_failed"},
+        )
+        assert retry_again.status_code == 200
+        assert retry_again.json()["data"]["up_to_date"] is True
+
+        sync2 = client.post("/api/v1/playlists/sync", json={"url": pl_url}).json()["data"]
+        assert sync2["summary"]["downloaded_count"] == 3
+        assert sync2["summary"]["failed_count"] == 0
+        assert sync2["summary"]["new_count"] == 0
+
+        # 3. Full re-download explicitly downloads all 3 indices
+        full_res = client.post(
+            "/api/v1/playlists/sync/download",
+            json={"url": pl_url, "mode": "full"},
+        )
+        assert full_res.status_code == 200
+        full_data = full_res.json()["data"]
+        assert full_data["target_count"] == 3
+        _wait_terminal(client, full_data["job_id"])
+        assert downloaded_calls[-1] == [1, 2, 3]
+
+    def test_failed_sync_download_does_not_mark_new_tracks_downloaded(
+        self, monkeypatch: pytest.MonkeyPatch, mock_public_dns: None
+    ) -> None:
+        """History updates only on success; failed new tracks remain retriable."""
+        pl_url = "https://www.youtube.com/playlist?list=PLsyncAtomicFail13"
+        entries = [
+            {"id": "f1", "playlist_index": 1, "title": "First Song", "duration": 140},
+            {"id": "f2", "playlist_index": 2, "title": "Second Song", "duration": 150},
+        ]
+        should_abort_new = False
+
+        def fake_extract(url: str, is_playlist: bool = False, **kwargs):
+            return {
+                "_type": "playlist",
+                "id": "PLsyncAtomicFail13",
+                "title": "Atomic History Playlist",
+                "uploader": "Atomic Artist",
+                "playlist_count": len(entries),
+                "entries": list(entries),
+            }
+
+        def fake_exec(job_id, url, temp_dir, selected_indices=None, **kwargs):
+            if should_abort_new:
+                raise RuntimeError("Simulated download failure before completion")
+            for idx in selected_indices or [1, 2]:
+                (temp_dir / f"{idx:03d} - Track {idx}.mp3").write_bytes(b"ID3ok")
+            return {
+                "title": "Atomic History Playlist",
+                "entries": [{"playlist_index": idx} for idx in (selected_indices or [1, 2])],
+            }
+
+        monkeypatch.setattr("app.services.metadata_service.extract_media_info", fake_extract)
+        monkeypatch.setattr("app.services.job_manager.execute_download", fake_exec)
+        monkeypatch.setattr("app.services.job_manager.tag_audio_file", lambda **kw: True)
+
+        sub = client.post(
+            "/api/v1/jobs",
+            json={
+                "url": pl_url,
+                "is_playlist": True,
+                "selected_indices": [1, 2],
+                "title": "Atomic History Playlist",
+                "tracks": [
+                    {"index": 1, "id": "f1", "title": "First Song", "duration_seconds": 140},
+                    {"index": 2, "id": "f2", "title": "Second Song", "duration_seconds": 150},
+                ],
+            },
+        )
+        assert sub.status_code == 201
+        _wait_terminal(client, sub.json()["data"]["job_id"])
+
+        # Track 3 added online, but new_only sync download fails
+        entries.append(
+            {"id": "f3", "playlist_index": 3, "title": "Third New Song", "duration": 160}
+        )
+        should_abort_new = True
+
+        sync_dl = client.post(
+            "/api/v1/playlists/sync/download",
+            json={"url": pl_url, "mode": "new_only"},
+        )
+        assert sync_dl.status_code == 200
+        job_id = sync_dl.json()["data"]["job_id"]
+        assert job_id is not None
+        final_status = _wait_terminal(client, job_id)
+        assert final_status["status"] == "failed"
+
+        # History MUST NOT mark f3 as downloaded after a failed sync job
+        sync_after = client.post("/api/v1/playlists/sync", json={"url": pl_url}).json()["data"]
+        assert sync_after["summary"]["downloaded_count"] == 2
+        downloaded_ids = {t["id"] for t in sync_after["downloaded_tracks"]}
+        assert downloaded_ids == {"f1", "f2"}
+        remaining_ids = {
+            t["id"] for t in (sync_after["new_tracks"] + sync_after["failed_tracks"])
+        }
+        assert "f3" in remaining_ids
