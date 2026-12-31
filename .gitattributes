@@ -1,0 +1,8 @@
+# Preserve exact CRLF byte-for-byte SHA-256 digests on protected legacy prototype files
+# verified by tests/test_preservation.py across Windows and Linux CI runners.
+app.py text eol=crlf
+music_fixer.py text eol=crlf
+templates/index.html text eol=crlf
+
+# Shell scripts and container entrypoints must always use LF line endings.
+*.sh text eol=lf
