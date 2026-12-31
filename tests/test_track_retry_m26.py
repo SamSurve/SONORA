@@ -12,6 +12,7 @@ Verifies:
 4. Frontend Details modal renders failed track errors and Retry Track button.
 """
 
+import threading
 import time
 import zipfile
 
@@ -19,10 +20,18 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import settings
-from app.db.database import get_db_read
-from app.db.repository import get_tracks_for_job
+from app.db.database import get_db_read, get_db_write
+from app.db.repository import (
+    add_track_to_job,
+    create_job,
+    get_job,
+    get_tracks_for_job,
+    update_job_status,
+    update_track_status,
+)
+from app.engine.ytdlp_engine import DownloadCancelledException
 from app.main import app
-from app.services.job_manager import JobManager
+from app.services.job_manager import JobConflictException, JobManager
 
 client = TestClient(app)
 
@@ -201,3 +210,214 @@ class TestM26IndividualTrackRetry:
         js = client.get("/static/js/app.js").text
         assert "/tracks/" in js
         assert "Retry Track" in js
+
+
+class TestTrackRetryCancellationAndRaceSafety:
+    """Regression tests for race-safe retry, cancellation, rollback, and retry counters."""
+
+    def test_cancelled_single_track_retry_preserves_cancelled_and_rolls_back_counter(
+        self, monkeypatch: pytest.MonkeyPatch, mock_public_dns: None
+    ) -> None:
+        started = threading.Event()
+        release = threading.Event()
+
+        def fake_exec(job_id, url, temp_dir, selected_indices=None, cancel_event=None, **kwargs):
+            if selected_indices == [1, 2]:
+                (temp_dir / "001 - Track One.mp3").write_bytes(b"ID3one")
+                return {
+                    "title": "Cancel Test Album",
+                    "uploader": "Artist",
+                    "entries": [
+                        {"playlist_index": 1, "title": "Track One", "duration": 100},
+                        None,
+                    ],
+                }
+            started.set()
+            release.wait(timeout=5)
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadCancelledException("Cancelled during retry")
+            raise AssertionError("Expected cancellation during retry")
+
+        monkeypatch.setattr("app.services.job_manager.execute_download", fake_exec)
+        monkeypatch.setattr("app.services.job_manager.tag_audio_file", lambda **kw: True)
+
+        res = client.post(
+            "/api/v1/jobs",
+            json={
+                "url": "https://www.youtube.com/playlist?list=PL_cancel_retry",
+                "is_playlist": True,
+                "selected_indices": [1, 2],
+                "title": "Cancel Test Album",
+                "tracks": [
+                    {"index": 1, "title": "Track One", "duration_seconds": 100},
+                    {"index": 2, "title": "Track Two", "duration_seconds": 120},
+                ],
+            },
+        )
+        assert res.status_code == 201
+        job_id = res.json()["data"]["job_id"]
+        initial = _wait_job_terminal(job_id)
+        assert initial["status"] == "completed"
+        assert initial["failed_tracks"] == 1
+
+        from app.api.v1.endpoints import get_job_manager
+
+        mgr = get_job_manager()
+        failures_before = mgr.circuit_breaker.consecutive_failures
+
+        retry_res = client.post(f"/api/v1/jobs/{job_id}/tracks/2/retry")
+        assert retry_res.status_code == 200
+        assert started.wait(timeout=5)
+
+        cancel_res = client.post(f"/api/v1/jobs/{job_id}/cancel")
+        assert cancel_res.status_code == 200
+        release.set()
+
+        terminal = _wait_job_terminal(job_id)
+        assert terminal["status"] == "cancelled"
+        assert mgr.circuit_breaker.consecutive_failures == failures_before
+
+        with get_db_read() as conn:
+            job_row = get_job(conn, job_id)
+            assert job_row is not None
+            assert job_row["status"] == "cancelled"
+            assert job_row["file_path"] and zipfile.is_zipfile(job_row["file_path"])
+            tracks = {t["track_index"]: t for t in get_tracks_for_job(conn, job_id)}
+            assert tracks[1]["status"] == "completed"
+            assert tracks[2]["status"] == "failed"
+            assert tracks[2]["retry_count"] == 0
+
+    def test_retry_failed_track_rolls_back_db_on_executor_submit_failure(
+        self, monkeypatch: pytest.MonkeyPatch, mock_public_dns: None
+    ) -> None:
+        mgr = JobManager(max_workers=1)
+        try:
+            job_id = "submit_fail_retry_job"
+            with get_db_write() as conn:
+                create_job(
+                    conn,
+                    job_id,
+                    "https://music.youtube.com/playlist?list=PL_SUBMIT_FAIL",
+                    "mp3_320",
+                    "320",
+                    is_playlist=True,
+                    session_id="sess-rollback",
+                )
+                update_job_status(
+                    conn,
+                    job_id,
+                    status="completed",
+                    progress=100,
+                    error_message="1 succeeded, 1 failed (retry failed tracks individually).",
+                )
+                add_track_to_job(conn, job_id, 1, "Track 1")
+                add_track_to_job(conn, job_id, 2, "Track 2")
+                update_track_status(conn, job_id, 1, "completed")
+                update_track_status(
+                    conn, job_id, 2, "failed", error_message="Original HTTP 503", retry_count=1
+                )
+
+            def _boom(*_args, **_kwargs):
+                raise RuntimeError("Executor shut down")
+
+            monkeypatch.setattr(mgr._executor, "submit", _boom)
+
+            with pytest.raises(RuntimeError, match="Executor shut down"):
+                mgr.retry_failed_track(job_id, 2, session_id="sess-rollback")
+
+            assert mgr.is_job_active(job_id) is False
+            with get_db_read() as conn:
+                job_row = get_job(conn, job_id)
+                assert job_row is not None
+                assert job_row["status"] == "completed"
+                assert "1 succeeded" in (job_row["error_message"] or "")
+                tracks = {t["track_index"]: t for t in get_tracks_for_job(conn, job_id)}
+                assert tracks[2]["status"] == "failed"
+                assert tracks[2]["error_message"] == "Original HTTP 503"
+                assert tracks[2]["retry_count"] == 1
+        finally:
+            mgr.shutdown(wait=True)
+
+    def test_concurrent_track_retry_is_rejected_and_counter_increments(
+        self, monkeypatch: pytest.MonkeyPatch, mock_public_dns: None
+    ) -> None:
+        mgr = JobManager(max_workers=2)
+        entered = threading.Event()
+        unblock = threading.Event()
+        try:
+            job_id = "concurrent_retry_job"
+            with get_db_write() as conn:
+                create_job(
+                    conn,
+                    job_id,
+                    "https://music.youtube.com/playlist?list=PL_CONC",
+                    "mp3_320",
+                    "320",
+                    is_playlist=True,
+                    session_id="sess-conc",
+                )
+                update_job_status(conn, job_id, status="completed", progress=100)
+                add_track_to_job(conn, job_id, 1, "Track 1")
+                update_track_status(conn, job_id, 1, "failed", error_message="Transient err")
+
+            def _slow_exec(*_args, **_kwargs):
+                entered.set()
+                unblock.wait(timeout=5)
+                raise RuntimeError("Upstream fail again")
+
+            monkeypatch.setattr("app.services.job_manager.execute_download", _slow_exec)
+
+            first = mgr.retry_failed_track(job_id, 1, session_id="sess-conc")
+            assert first["retry_count"] == 1
+            assert entered.wait(timeout=5)
+
+            with pytest.raises(JobConflictException):
+                mgr.retry_failed_track(job_id, 1, session_id="sess-conc")
+
+            unblock.set()
+            ctx = mgr.get_active_context(job_id)
+            if ctx and ctx.future:
+                ctx.future.result(timeout=5)
+
+            with get_db_read() as conn:
+                tracks = get_tracks_for_job(conn, job_id)
+                assert tracks[0]["status"] == "failed"
+                assert tracks[0]["retry_count"] == 1
+        finally:
+            unblock.set()
+            mgr.shutdown(wait=True)
+
+    def test_parent_job_cancellation_marks_unfinished_child_tracks_failed(
+        self, monkeypatch: pytest.MonkeyPatch, mock_public_dns: None
+    ) -> None:
+        mgr = JobManager(max_workers=1)
+        try:
+            job_id = "cancel_parent_tracks_job"
+            with get_db_write() as conn:
+                create_job(
+                    conn,
+                    job_id,
+                    "https://music.youtube.com/playlist?list=PL_CANCEL_CHILDREN",
+                    "mp3_320",
+                    "320",
+                    is_playlist=True,
+                    session_id="sess-c",
+                )
+                add_track_to_job(conn, job_id, 1, "Track 1")
+                add_track_to_job(conn, job_id, 2, "Track 2")
+                update_track_status(conn, job_id, 1, "completed")
+                update_track_status(conn, job_id, 2, "downloading")
+
+            assert mgr.cancel_job(job_id) is True
+            # Cancelling a second time after terminal state returns False
+            assert mgr.cancel_job(job_id) is False
+
+            with get_db_read() as conn:
+                job_row = get_job(conn, job_id)
+                assert job_row is not None
+                assert job_row["status"] == "cancelled"
+                tracks = {t["track_index"]: t for t in get_tracks_for_job(conn, job_id)}
+                assert tracks[1]["status"] == "completed"
+                assert tracks[2]["status"] == "failed"
+        finally:
+            mgr.shutdown(wait=True)

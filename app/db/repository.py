@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS tracks (
     duration INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'pending',
     error_message TEXT,
+    retry_count INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE,
     UNIQUE(job_id, track_index)
 );
@@ -125,6 +126,8 @@ def init_db(conn: sqlite3.Connection) -> None:
     track_columns = {row[1] for row in track_cursor.fetchall()}
     if "error_message" not in track_columns:
         conn.execute("ALTER TABLE tracks ADD COLUMN error_message TEXT;")
+    if "retry_count" not in track_columns:
+        conn.execute("ALTER TABLE tracks ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;")
 
     # Ensure indexes exist on legacy databases
     conn.execute(
@@ -339,18 +342,66 @@ def update_track_status(
     track_index: int,
     status: str,
     error_message: str | None = None,
+    retry_count: int | None = None,
 ) -> bool:
-    """Updates the status and optional error_message of a specific track within a job."""
+    """Updates the status, optional error_message, and optional retry_count of a track."""
+    fields = ["status = ?"]
+    params: list[Any] = [status]
     if error_message is not None:
-        query = (
-            "UPDATE tracks SET status = ?, error_message = ? "
-            "WHERE job_id = ? AND track_index = ?"
-        )
-        cursor = conn.execute(query, (status, error_message, job_id, track_index))
-    else:
-        query = "UPDATE tracks SET status = ? WHERE job_id = ? AND track_index = ?"
-        cursor = conn.execute(query, (status, job_id, track_index))
+        fields.append("error_message = ?")
+        params.append(error_message)
+    if retry_count is not None:
+        fields.append("retry_count = ?")
+        params.append(max(0, int(retry_count)))
+    params.extend([job_id, track_index])
+    query = f"UPDATE tracks SET {', '.join(fields)} WHERE job_id = ? AND track_index = ?"  # noqa: S608
+    cursor = conn.execute(query, tuple(params))
     return cursor.rowcount > 0
+
+
+def increment_track_retry_count(
+    conn: sqlite3.Connection,
+    job_id: str,
+    track_index: int,
+) -> int:
+    """Atomically increments a track's retry_count and returns the new value."""
+    conn.execute(
+        """
+        UPDATE tracks
+        SET retry_count = COALESCE(retry_count, 0) + 1
+        WHERE job_id = ? AND track_index = ?
+        """,
+        (job_id, track_index),
+    )
+    row = conn.execute(
+        "SELECT retry_count FROM tracks WHERE job_id = ? AND track_index = ?",
+        (job_id, track_index),
+    ).fetchone()
+    return int(row[0]) if row else 0
+
+
+def decrement_track_retry_count(
+    conn: sqlite3.Connection,
+    job_id: str,
+    track_index: int,
+) -> int:
+    """Safely decrements a track's retry_count (floor 0) on cancelled or rolled-back retries."""
+    conn.execute(
+        """
+        UPDATE tracks
+        SET retry_count = CASE
+            WHEN COALESCE(retry_count, 0) > 0 THEN retry_count - 1
+            ELSE 0
+        END
+        WHERE job_id = ? AND track_index = ?
+        """,
+        (job_id, track_index),
+    )
+    row = conn.execute(
+        "SELECT retry_count FROM tracks WHERE job_id = ? AND track_index = ?",
+        (job_id, track_index),
+    ).fetchone()
+    return int(row[0]) if row else 0
 
 
 def get_expired_jobs(

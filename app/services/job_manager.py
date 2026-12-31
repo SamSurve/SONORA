@@ -48,6 +48,7 @@ from app.db.repository import (
     count_active_jobs_for_session,
     count_queued_jobs,
     create_job,
+    decrement_track_retry_count,
     delete_job_record,
     delete_terminal_jobs_by_ids,
     fail_unfinished_tracks_for_job,
@@ -57,6 +58,7 @@ from app.db.repository import (
     get_job_queue_position,
     get_queued_job_positions,
     get_tracks_for_job,
+    increment_track_retry_count,
     list_active_disk_reservations,
     list_session_storage_jobs,
     list_terminal_jobs_for_session,
@@ -1409,6 +1411,11 @@ class JobManager:
                 self._active_jobs.pop(job_id, None)
             try:
                 with get_db_write() as conn:
+                    fail_unfinished_tracks_for_job(
+                        conn,
+                        job_id=job_id,
+                        error_message="Job submission failed prior to execution.",
+                    )
                     update_job_status(
                         conn,
                         job_id=job_id,
@@ -1721,53 +1728,70 @@ class JobManager:
                 reset_request_id(token)
 
     def cancel_job(self, job_id: str) -> bool:
-        """Cooperatively signals an active job to cancel and updates its state."""
+        """Cooperatively signals an active job to cancel and updates its state atomically."""
         self._dequeue_job_order(job_id)
         with self._registry_lock:
             context = self._active_jobs.get(job_id)
 
         if not context:
-            # Check if job exists in DB in queued/running state
-            with get_db_read() as conn:
-                job = get_job(conn, job_id)
-            if job and job["status"] in (
-                JobStatus.QUEUED.value,
-                JobStatus.DOWNLOADING.value,
-                JobStatus.FETCHING_METADATA.value,
-                JobStatus.CONVERTING.value,
-                JobStatus.TAGGING.value,
-            ):
-                with self._quota_lock:
-                    self._active_estimated_bytes.pop(job_id, None)
+            cancelled_from_db = False
+            has_valid_artifact = False
+            with self._quota_lock:
                 with get_db_write() as conn:
-                    update_job_status(
-                        conn,
-                        job_id=job_id,
-                        status=JobStatus.CANCELLED.value,
-                        error_message="Job was cancelled by user.",
-                    )
+                    job = get_job(conn, job_id)
+                    if job and job["status"] in ACTIVE_JOB_STATUSES:
+                        has_valid_artifact = self._has_valid_completed_artifact(
+                            job.get("file_path")
+                        )
+                        self._active_estimated_bytes.pop(job_id, None)
+                        fail_unfinished_tracks_for_job(
+                            conn,
+                            job_id=job_id,
+                            error_message="Job was cancelled by user.",
+                        )
+                        update_job_status(
+                            conn,
+                            job_id=job_id,
+                            status=JobStatus.CANCELLED.value,
+                            error_message="Job was cancelled by user.",
+                        )
+                        cancelled_from_db = True
+            if cancelled_from_db:
                 cleanup_job_temp_dir(job_id)
-                cleanup_job_completed_dir(job_id)
+                self._cleanup_retry_temp_dirs_for_job(job_id)
+                if not has_valid_artifact:
+                    cleanup_job_completed_dir(job_id)
                 return True
             return False
 
         logger.info("Signaling cancellation for job '%s'.", job_id)
         context.cancel_event.set()
 
-        # Release reservation and update DB status atomically
+        # Release reservation and update DB status atomically if job has not already finished
+        transitioned = False
         with self._quota_lock:
-            self._active_estimated_bytes.pop(job_id, None)
             with get_db_write() as conn:
-                update_job_status(
-                    conn,
-                    job_id=job_id,
-                    status=JobStatus.CANCELLED.value,
-                    error_message="Job was cancelled by user.",
-                )
+                current_job = get_job(conn, job_id)
+                if current_job and current_job["status"] in ACTIVE_JOB_STATUSES:
+                    self._active_estimated_bytes.pop(job_id, None)
+                    fail_unfinished_tracks_for_job(
+                        conn,
+                        job_id=job_id,
+                        error_message="Job was cancelled by user.",
+                    )
+                    update_job_status(
+                        conn,
+                        job_id=job_id,
+                        status=JobStatus.CANCELLED.value,
+                        error_message="Job was cancelled by user.",
+                    )
+                    transitioned = True
+
+        if not transitioned:
+            return False
 
         # Note: We do NOT perform immediate rmtree here while worker thread holds open file handles.
         # Worker thread will exit cooperatively via DownloadCancelledException and clean up.
-
         context.emit(
             ProgressEvent(
                 job_id=job_id,
@@ -2602,6 +2626,8 @@ class JobManager:
                 raise
 
             with get_db_write() as conn:
+                if context.cancel_event.is_set():
+                    raise DownloadCancelledException("Cancelled before completion.")
                 update_job_status(
                     conn=conn,
                     job_id=job_id,
@@ -2658,21 +2684,27 @@ class JobManager:
 
         try:
             with get_db_write() as conn:
-                if status == JobStatus.FAILED:
-                    for t_row in get_tracks_for_job(conn, job_id):
-                        if t_row["status"] in (
-                            TrackStatus.PENDING.value,
-                            TrackStatus.DOWNLOADING.value,
-                            TrackStatus.CONVERTING.value,
-                            TrackStatus.TAGGING.value,
-                        ):
-                            update_track_status(
-                                conn,
-                                job_id=job_id,
-                                track_index=t_row["track_index"],
-                                status=TrackStatus.FAILED.value,
-                                error_message=safe_error_msg or "Job failed.",
-                            )
+                existing_job = get_job(conn, job_id)
+                if (
+                    existing_job
+                    and existing_job.get("status") == JobStatus.CANCELLED.value
+                    and status != JobStatus.CANCELLED
+                ):
+                    status = JobStatus.CANCELLED
+                    safe_error_msg = (
+                        existing_job.get("error_message") or "Job was cancelled by user."
+                    )
+                if status in (JobStatus.FAILED, JobStatus.CANCELLED):
+                    fail_unfinished_tracks_for_job(
+                        conn,
+                        job_id=job_id,
+                        error_message=safe_error_msg
+                        or (
+                            "Job was cancelled by user."
+                            if status == JobStatus.CANCELLED
+                            else "Job failed."
+                        ),
+                    )
                 update_job_status(
                     conn,
                     job_id=job_id,
@@ -2712,33 +2744,50 @@ class JobManager:
         session_id: str | None = None,
         request_id: str | None = None,
     ) -> dict[str, Any]:
-        """Retries a single failed track in an existing playlist job."""
+        """Retries a single failed track in an existing playlist job safely and atomically."""
         if not session_id:
             raise JobNotFoundException("Job not found")
 
-        with get_db_read() as conn:
-            job = get_job(conn, job_id, session_id=session_id)
-            if not job:
-                raise JobNotFoundException("Job not found")
-            tracks = get_tracks_for_job(conn, job_id)
+        context = JobContext(job_id, request_id=request_id)
+        with self._registry_lock:
+            if job_id in self._active_jobs:
+                raise JobConflictException(
+                    "Cannot retry an individual track while the job is currently active."
+                )
+            self._active_jobs[job_id] = context
 
-        if job.get("status") in ACTIVE_JOB_STATUSES or self.is_job_active(job_id):
-            raise JobConflictException(
-                "Cannot retry an individual track while the job is currently active."
-            )
-
-        target_track = next((t for t in tracks if t.get("track_index") == track_index), None)
-        if not target_track:
-            raise JobNotFoundException(f"Track {track_index} not found in job '{job_id}'.")
-        if target_track.get("status") != TrackStatus.FAILED.value:
-            raise ValueError(
-                f"Track {track_index} is '{target_track.get('status')}', not failed."
-            )
-
-        validate_url(job["url"], resolve_dns=True)
-        claimed_probe = self.circuit_breaker.before_call()
+        claimed_probe = False
+        db_transitioned = False
+        prior_job_status = JobStatus.COMPLETED.value
+        prior_job_error: str | None = None
+        prior_track_error: str | None = None
+        prior_retry_count = 0
 
         try:
+            with get_db_read() as conn:
+                job = get_job(conn, job_id, session_id=session_id)
+                if not job:
+                    raise JobNotFoundException("Job not found")
+                tracks = get_tracks_for_job(conn, job_id)
+
+            if job.get("status") in ACTIVE_JOB_STATUSES:
+                raise JobConflictException(
+                    "Cannot retry an individual track while the job is currently active."
+                )
+
+            target_track = next(
+                (t for t in tracks if t.get("track_index") == track_index), None
+            )
+            if not target_track:
+                raise JobNotFoundException(f"Track {track_index} not found in job '{job_id}'.")
+            if target_track.get("status") != TrackStatus.FAILED.value:
+                raise ValueError(
+                    f"Track {track_index} is '{target_track.get('status')}', not failed."
+                )
+
+            validate_url(job["url"], resolve_dns=True)
+            claimed_probe = self.circuit_breaker.before_call()
+
             with self._quota_lock:
                 self._enforce_global_disk_reservation_locked(need_bytes=0, exclude_job_id=job_id)
                 self.enforce_session_storage_quota(
@@ -2747,6 +2796,34 @@ class JobManager:
                     exclude_job_id=job_id,
                 )
                 with get_db_write() as conn:
+                    fresh_job = get_job(conn, job_id, session_id=session_id)
+                    if not fresh_job:
+                        raise JobNotFoundException("Job not found")
+                    if fresh_job.get("status") in ACTIVE_JOB_STATUSES:
+                        raise JobConflictException(
+                            "Cannot retry an individual track while the job is currently active."
+                        )
+                    fresh_tracks = get_tracks_for_job(conn, job_id)
+                    fresh_track = next(
+                        (t for t in fresh_tracks if t.get("track_index") == track_index), None
+                    )
+                    if not fresh_track:
+                        raise JobNotFoundException(
+                            f"Track {track_index} not found in job '{job_id}'."
+                        )
+                    if fresh_track.get("status") != TrackStatus.FAILED.value:
+                        raise ValueError(
+                            f"Track {track_index} is '{fresh_track.get('status')}', not failed."
+                        )
+
+                    prior_job_status = str(fresh_job.get("status") or JobStatus.COMPLETED.value)
+                    prior_job_error = fresh_job.get("error_message")
+                    prior_track_error = fresh_track.get("error_message")
+                    prior_retry_count = int(fresh_track.get("retry_count") or 0)
+                    job = fresh_job
+                    target_track = fresh_track
+
+                    new_retry_count = increment_track_retry_count(conn, job_id, track_index)
                     update_track_status(
                         conn,
                         job_id=job_id,
@@ -2760,15 +2837,8 @@ class JobManager:
                         status=JobStatus.DOWNLOADING.value,
                         error_message="",
                     )
-        except Exception:
-            self.circuit_breaker.release_probe(claimed_probe)
-            raise
+                    db_transitioned = True
 
-        context = JobContext(job_id, request_id=request_id)
-        with self._registry_lock:
-            self._active_jobs[job_id] = context
-
-        try:
             future = self._executor.submit(
                 self._run_single_track_retry,
                 job=job,
@@ -2776,18 +2846,45 @@ class JobManager:
                 context=context,
                 session_id=session_id,
                 cb_probe_claimed=claimed_probe,
+                prior_track_error=prior_track_error,
             )
             context.future = future
         except Exception:
             self.circuit_breaker.release_probe(claimed_probe)
+            if db_transitioned:
+                try:
+                    with get_db_write() as conn:
+                        update_track_status(
+                            conn,
+                            job_id=job_id,
+                            track_index=track_index,
+                            status=TrackStatus.FAILED.value,
+                            error_message=prior_track_error or "Track retry failed to start.",
+                            retry_count=prior_retry_count,
+                        )
+                        update_job_status(
+                            conn,
+                            job_id=job_id,
+                            status=prior_job_status,
+                            error_message=prior_job_error or "",
+                        )
+                except Exception as rollback_err:
+                    logger.error(
+                        "Failed to roll back track retry state for '%s' track %d: %s",
+                        job_id,
+                        track_index,
+                        rollback_err,
+                    )
             with self._registry_lock:
-                self._active_jobs.pop(job_id, None)
+                if self._active_jobs.get(job_id) is context:
+                    self._active_jobs.pop(job_id, None)
             raise
 
         return {
             "job_id": job_id,
             "track_index": track_index,
             "status": TrackStatus.DOWNLOADING.value,
+            "retry_count": new_retry_count,
         }
 
     def _run_single_track_retry(
@@ -2797,6 +2894,7 @@ class JobManager:
         context: JobContext,
         session_id: str | None = None,
         cb_probe_claimed: bool = False,
+        prior_track_error: str | None = None,
     ) -> None:
         """Worker task downloading and merging a single failed track into the parent output."""
         job_id = str(job["id"])
@@ -2804,6 +2902,7 @@ class JobManager:
         retry_temp_dir = get_job_temp_dir(f"{job_id}_retry_{track_index}")
         completed_dir = get_job_completed_dir(job_id)
         cb_outcome_recorded = False
+        staged_track: Path | None = None
         token = None
         if context.request_id:
             from app.core.logging import reset_request_id, set_request_id
@@ -2813,7 +2912,48 @@ class JobManager:
         def _cleanup_retry_temp() -> None:
             cleanup_job_temp_dir(f"{job_id}_retry_{track_index}")
 
+        def _handle_cancelled_retry() -> None:
+            if staged_track and staged_track.exists():
+                try:
+                    staged_track.unlink()
+                except OSError:
+                    pass
+            with get_db_write() as conn:
+                decrement_track_retry_count(conn, job_id, track_index)
+                update_track_status(
+                    conn,
+                    job_id=job_id,
+                    track_index=track_index,
+                    status=TrackStatus.FAILED.value,
+                    error_message=prior_track_error or "Track retry cancelled by user.",
+                )
+                current_job = get_job(conn, job_id)
+                cancel_msg = (
+                    (current_job.get("error_message") if current_job else None)
+                    or "Job was cancelled by user."
+                )
+                update_job_status(
+                    conn,
+                    job_id=job_id,
+                    status=JobStatus.CANCELLED.value,
+                    error_message=cancel_msg,
+                )
+            context.emit(
+                ProgressEvent(
+                    job_id=job_id,
+                    stage=JobStatus.CANCELLED.value,
+                    percent=0.0,
+                    speed_bytes=0.0,
+                    eta_seconds=0,
+                    current_track="Cancelled",
+                    track_index=track_index,
+                )
+            )
+
         try:
+            if context.cancel_event.is_set():
+                raise DownloadCancelledException("Job was cancelled by user.")
+
             profile_str = str(job.get("profile") or DownloadProfile.STANDARD.value)
             format_str = str(job.get("format") or "mp3_320")
             quality_str = str(job.get("quality") or "320")
@@ -2837,6 +2977,9 @@ class JobManager:
                 video_container=format_str if is_video else None,
                 video_resolution=quality_str if is_video else None,
             )
+
+            if context.cancel_event.is_set():
+                raise DownloadCancelledException("Job was cancelled by user.")
 
             downloaded = [
                 f
@@ -2910,6 +3053,9 @@ class JobManager:
                 track_number=track_index,
             )
 
+            if context.cancel_event.is_set():
+                raise DownloadCancelledException("Job was cancelled by user.")
+
             existing_file_str = job.get("file_path")
             existing_path = Path(existing_file_str) if existing_file_str else None
             if (
@@ -2934,47 +3080,62 @@ class JobManager:
                     reclaim_source_files=True,
                 )
 
-            with get_db_write() as conn:
-                add_track_to_job(
-                    conn=conn,
-                    job_id=job_id,
-                    track_index=track_index,
-                    track_title=final_title,
-                    duration=int(track.get("duration") or 0),
-                )
-                update_track_status(
-                    conn,
-                    job_id=job_id,
-                    track_index=track_index,
-                    status=TrackStatus.COMPLETED.value,
-                    error_message="",
-                )
-                all_tracks = get_tracks_for_job(conn, job_id)
-                remaining_failed = sum(
-                    1 for t in all_tracks if t["status"] == TrackStatus.FAILED.value
-                )
-                remaining_ok = sum(
-                    1 for t in all_tracks if t["status"] == TrackStatus.COMPLETED.value
-                )
-                note = (
-                    f"{remaining_ok} succeeded, {remaining_failed} failed "
-                    "(retry failed tracks individually)."
-                    if remaining_failed > 0
-                    else ""
-                )
-                update_job_status(
-                    conn,
-                    job_id=job_id,
-                    status=JobStatus.COMPLETED.value,
-                    progress=100,
-                    speed=0.0,
-                    eta=0,
-                    file_path=str(final_delivery_path),
-                    file_size=total_size,
-                    downloaded_bytes=total_size,
-                    total_bytes=total_size,
-                    error_message=note,
-                )
+            with self._quota_lock:
+                with get_db_write() as conn:
+                    if context.cancel_event.is_set():
+                        raise DownloadCancelledException("Cancelled before completion.")
+                    current_retry_row = next(
+                        (
+                            t
+                            for t in get_tracks_for_job(conn, job_id)
+                            if t["track_index"] == track_index
+                        ),
+                        None,
+                    )
+                    preserved_retry_count = int(
+                        (current_retry_row or {}).get("retry_count") or 0
+                    )
+                    add_track_to_job(
+                        conn=conn,
+                        job_id=job_id,
+                        track_index=track_index,
+                        track_title=final_title,
+                        duration=int(track.get("duration") or 0),
+                    )
+                    update_track_status(
+                        conn,
+                        job_id=job_id,
+                        track_index=track_index,
+                        status=TrackStatus.COMPLETED.value,
+                        error_message="",
+                        retry_count=preserved_retry_count,
+                    )
+                    all_tracks = get_tracks_for_job(conn, job_id)
+                    remaining_failed = sum(
+                        1 for t in all_tracks if t["status"] == TrackStatus.FAILED.value
+                    )
+                    remaining_ok = sum(
+                        1 for t in all_tracks if t["status"] == TrackStatus.COMPLETED.value
+                    )
+                    note = (
+                        f"{remaining_ok} succeeded, {remaining_failed} failed "
+                        "(retry failed tracks individually)."
+                        if remaining_failed > 0
+                        else ""
+                    )
+                    update_job_status(
+                        conn,
+                        job_id=job_id,
+                        status=JobStatus.COMPLETED.value,
+                        progress=100,
+                        speed=0.0,
+                        eta=0,
+                        file_path=str(final_delivery_path),
+                        file_size=total_size,
+                        downloaded_bytes=total_size,
+                        total_bytes=total_size,
+                        error_message=note,
+                    )
 
             self.circuit_breaker.record_success()
             cb_outcome_recorded = True
@@ -2993,14 +3154,26 @@ class JobManager:
                     file_size=total_size,
                 )
             )
+        except DownloadCancelledException:
+            logger.info(
+                "Single-track retry cancelled for job '%s' track %d.", job_id, track_index
+            )
+            _handle_cancelled_retry()
         except Exception as exc:
+            if context.cancel_event.is_set():
+                logger.info(
+                    "Single-track retry interrupted by cancellation for job '%s' track %d.",
+                    job_id,
+                    track_index,
+                )
+                _handle_cancelled_retry()
+                return
             if not is_disk_full_error(exc):
                 self.circuit_breaker.record_failure()
                 cb_outcome_recorded = True
             raw_err = redact_secrets(str(exc))
             clean_err = re.sub(r"[A-Za-z]:\\[^\s]+", "[path]", raw_err)
-            existing_file_str = job.get("file_path")
-            has_existing = bool(existing_file_str and Path(existing_file_str).exists())
+            has_existing = self._has_valid_completed_artifact(job.get("file_path"))
             with get_db_write() as conn:
                 update_track_status(
                     conn,
@@ -3035,7 +3208,8 @@ class JobManager:
             if not cb_outcome_recorded:
                 self.circuit_breaker.release_probe(cb_probe_claimed)
             with self._registry_lock:
-                self._active_jobs.pop(job_id, None)
+                if self._active_jobs.get(job_id) is context:
+                    self._active_jobs.pop(job_id, None)
             if token is not None:
                 reset_request_id(token)
 
