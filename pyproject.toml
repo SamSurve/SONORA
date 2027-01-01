@@ -18,6 +18,8 @@ dependencies = [
     "pydantic==2.9.2",
     "pydantic-settings==2.5.2",
     "yt-dlp==2026.12.12",
+    "requests>=2.32.0,<3.0.0",
+    "urllib3>=2.2.0,<3.0.0",
     "mutagen==1.47.0",
     "python-multipart>=0.0.20",
     "pillow>=10.4.0,<14.0.0",
