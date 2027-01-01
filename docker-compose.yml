@@ -20,6 +20,8 @@ services:
     environment:
       - APP_ENV=production
       - DEBUG=false
+      # Set SESSION_COOKIE_SECURE=true when serving behind an HTTPS reverse proxy
+      - SESSION_COOKIE_SECURE=${SESSION_COOKIE_SECURE:-false}
       - CANONICAL_BASE_URL=https://sonora.app
       - MAX_CONCURRENT_WORKERS=4
       - RATE_LIMIT_PER_MINUTE=10

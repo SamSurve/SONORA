@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from fastapi import Request, Response
 
 from app.core.config import settings
+from app.core.security import is_trusted_proxy, normalize_client_ip
 from app.db.database import get_db_read, get_db_write
 from app.db.repository import (
     _is_timestamp_expired,
@@ -104,6 +105,10 @@ def set_session_cookie(
         secure_flag = True
     elif request and request.url.scheme == "https":
         secure_flag = True
+    elif request and request.client:
+        peer = normalize_client_ip(request.client.host)
+        proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+        secure_flag = bool(peer and is_trusted_proxy(peer) and proto == "https")
     else:
         secure_flag = False
 
