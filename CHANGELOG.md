@@ -1,6 +1,18 @@
 # SONORA — CHANGELOG
-
+ 
 All notable changes to the SONORA platform are documented in this file.
+
+## [4.15.0] - 2027-01-01
+
+### Release Hardening, Smart Playlist Sync, UI Polish & Real-Provider Readiness
+- **Dependencies & Real-Provider Verification (`requirements.txt`, `pyproject.toml`, `tests/test_real_provider_integration.py`):**
+  - Upgraded `yt-dlp` from `2024.9.27` to `2026.12.12`, re-verified all 35 runtime SSRF/DNS-rebinding tests, and added an opt-in controlled real-provider metadata integration test (`SONORA_RUN_REAL_PROVIDER_TESTS=1`, `@pytest.mark.real_provider`).
+- **Security & Container Configuration (`app/core/session.py`, `docker-compose.yml`, `Dockerfile`, `docker-entrypoint.sh`, `tests/test_production_readiness.py`):**
+  - Added trusted `X-Forwarded-Proto: https` detection in `set_session_cookie()`, configured `SESSION_COOKIE_SECURE=${SESSION_COOKIE_SECURE:-false}` in `docker-compose.yml` for HTTP LAN compatibility without weakening `APP_ENV=production` defaults, and committed hardened `gosu` / `docker-entrypoint.sh` non-root container startup.
+- **UI & Asset Polish (`app/static/css/styles.css`, `app/static/index.html`, `app/static/js/app.js`, `app/static/img/fallback-artwork.png`, `tests/test_frontend.py`):**
+  - Added `#video-options-panel` `.is-active` toggle styling, excluded `mkv`/`webm` from audio bitrate upsampling notices, added `#library-media-type-filter` + rich metadata display (`artist`, `duration`, `media_type`), replaced blocking `alert()` calls with inline feedback, preserved URL on error retry, rehydrated active jobs on reload, and replaced the 1x1 fallback PNG with a 256x256 raster asset.
+- **Antigravity Project Skills (`.agents/skills/`):**
+  - Added `sonora-testing`, `sonora-security-audit`, `sonora-playlist-sync`, and `sonora-release-ops` skills with YAML frontmatter and documented `/skill-name` usage in `README.md`.
 
 ## [4.14.0-m21-m31] - 2026-12-07
 
@@ -40,6 +52,174 @@ All notable changes to the SONORA platform are documented in this file.
   - Added thread-safe `CircuitBreaker` (`CIRCUIT_BREAKER_THRESHOLD=5`, `CIRCUIT_BREAKER_COOLDOWN_SECONDS=60`, `release_probe()` for non-upstream aborts) emitting `HTTP 503` + `Retry-After` on `/metadata`, `/jobs`, and `/jobs/{id}/retry` on persistent upstream failures while keeping single-job transient retries and client/SSRF validation intact.
 - **M45 — Release Gate & Documentation Synchronization:**
   - Upgraded `.venv` `python-multipart` (`0.0.12` -> `0.0.34`, matching `>=0.0.20` for CVE-2024-53981), synchronized root docs, roadmaps, `CHANGELOG.md`, and `migration/parts.json` manifest; ran full `pytest`, `ruff`, security, manifest, and preservation checks; classified `docker-smoke` (**CI-only**) and `playwright`/`pip-audit`/`bandit` (**unverified**).
+
+## [4.12.0-log01] - 2026-09-28
+
+### Nuclear Audit Repair #12: LOG-01 — Request Correlation ID Middleware & Observability Hardening
+- **ContextVar Correlation Tracking & Formatting (`app/core/logging.py`):**
+  - Implemented async-safe `_request_id_ctx` using Python `contextvars` to manage request correlation lifecycles.
+  - Implemented `CorrelationIdFilter` to automatically inject `request_id` (or `"-"`) into all LogRecords.
+  - Formatted console logs with structured `[req_id=%(request_id)s]`.
+- **Inbound Header Policy & Security Validation (`app/core/logging.py`, `app/main.py`):**
+  - Added `correlation_id_middleware` extracting or generating high-entropy request IDs (`req_<16_hex_chars>`).
+  - Enforced strict alphanumeric character validation (`^[a-zA-Z0-9_-]{8,64}$`) and rejected log injection characters (CR, LF, null, escape).
+  - Attached `X-Request-ID` header to all HTTP responses and unhandled exception responses.
+- **Worker Thread Context Propagation (`app/services/job_manager.py`, `app/api/v1/endpoints.py`):**
+  - Attached originating `request_id` to `JobContext` during job creation.
+  - Bound correlation ID to worker thread logging contexts during task execution.
+- **Deterministic Test Suite (`tests/test_correlation_id_logging.py`):**
+  - Added 20 unit and integration tests covering header policy, injection rejection, response echoing, context isolation, SSE stability, and sensitive credential protection.
+
+## [4.11.0-ui01] - 2026-09-28
+
+### Nuclear Audit Repair #11: UI-01 — Frontend Search Debounce, AbortController & Request Lifecycle Hardening
+- **Reusable Debounce Utility (`app/static/js/app.js`):**
+  - Implemented `debounce(func, waitMs = 250)` with `.cancel()` capability.
+  - Collapses rapid typing into a single bounded network request after a 250ms settling window.
+  - Automatically cancels pending timers when clearing the search input, changing filter chips, refreshing, or paging.
+- **Active Request AbortController Lifecycle (`app/static/js/app.js`):**
+  - Instantiates `AbortController` for each search request and aborts superseded in-flight requests with reason `'superseded'`.
+  - Silently handles `AbortError` / `controller.signal.aborted` without raising false error toasts or disrupting table loading states.
+- **Request Generation / Version Token Guard (`app/static/js/app.js`):**
+  - Tracks `searchGeneration` counter on `libraryState`, verifying `currentGeneration === libraryState.searchGeneration` before rendering data.
+  - Eliminates microtask and network latency races from out-of-order stale responses.
+- **Deterministic Test Suite (`tests/test_frontend_search_debounce.py`):**
+  - Added unit tests and simulated async typing race tests validating 250ms debounce, cancellation, generation guards, URL encoding, and AbortError suppression.
+
+## [4.10.0-sec03] - 2026-09-28
+
+### Nuclear Audit Repair #10: SEC-03 — Multi-Hop Proxy Client IP Validation & Spoofing Hardening
+- **Multi-Hop Right-to-Left Trust Traversal (`app/core/security.py`):**
+  - Implemented `extract_client_ip()` with strict right-to-left evaluation of `X-Forwarded-For` chains.
+  - Traversal terminates at the first untrusted upstream IP outside the `TRUSTED_PROXIES` perimeter, preventing leftmost header spoofing.
+  - Normalizes IP addresses (unwraps IPv4-mapped IPv6, strips port suffixes, validates IPv4/IPv6 literals).
+- **CIDR Network Validation & Secure Defaults (`app/core/config.py`, `.env.example`):**
+  - Added `parse_trusted_proxies()` and `is_trusted_proxy()` with full CIDR subnet matching (`IPv4Network` / `IPv6Network`).
+  - Switched default `TRUSTED_PROXIES` to `[]` (zero trust by default for standalone deployments).
+  - Added strict configuration validation raising `ValueError` on malformed IP/CIDR strings.
+- **Deterministic Adversarial Test Matrix (`tests/test_security_proxy_ip.py`):**
+  - Added 17 deterministic unit and integration tests covering spoofed headers, multi-proxy chains, mixed trust boundaries, malformed IPs, IPv6/IPv4-mapped notations, and rate-limiter identity defense.
+
+## [4.9.0-med01] - 2026-09-28
+
+### Nuclear Audit Repair #9: MED-01 — M4A / MP4 WebP Cover Artwork Compatibility
+- **In-Memory WebP to JPEG Conversion (`app/engine/audio_tagger.py`):**
+  - Implemented `_convert_webp_to_jpeg()` converting WebP cover artwork directly to high-quality JPEG in-memory.
+  - Automatically composites transparent RGBA/LA artwork onto clean white RGB backgrounds.
+  - Integrated into `_tag_m4a()` for MP4 `covr` atom embedding without temporary disk files.
+- **Dependency & Regression Tests (`requirements.txt`, `pyproject.toml`, `tests/test_audio_tagger_webp.py`):**
+  - Added `pillow>=10.4.0`.
+  - Added deterministic tests for WebP, PNG, and JPEG cover artwork tagging in M4A media files.
+
+## [4.8.0-inf01] - 2026-09-28
+
+### Nuclear Audit Repair #8: INF-01 — YouTube Deployment Configuration Hardening (Proxy & Cookies Hooks)
+- **Operator Egress Proxy & Cookies Settings (`app/core/config.py`):**
+  - Added optional `YTDLP_PROXY: str | None = None` and `YTDLP_COOKIES_PATH: Path | None = None` with automatic path parsing.
+  - Documented optional variables in `.env.example`.
+- **yt-dlp Option Builder Integration (`app/engine/ytdlp_engine.py`):**
+  - Propagated `opts["proxy"]` and `opts["cookiefile"]` to `build_ydl_options()` and `extract_media_info()` when configured.
+  - Added fast-fail validation raising `FileNotFoundError` if a non-existent cookie file path is configured.
+  - Maintained zero credential logging and strictly preserved existing `SEC-02` transport socket pinning and SSRF defenses.
+- **Deterministic Configuration Tests (`tests/test_infra_ytdlp_config.py`):**
+  - Added unit tests verifying default option cleanliness, proxy propagation, cookie file propagation, and missing-file exception handling.
+
+## [4.7.0-perf01] - 2026-09-28
+
+### Nuclear Audit Repair #7: PERF-01 — Playlist Archive 2x Disk Storage Spike Elimination
+- **Incremental Disk Reclaim & Atomic Staging (`app/engine/archive_packager.py`):**
+  - Updated `create_playlist_zip()` to write to an atomic staging archive `.{clean_title}.zip.tmp` and progressively unlink each source track file as soon as it is safely compressed into the archive stream.
+  - Eliminated the $2.0\times$ storage spike during playlist packaging, reducing peak disk consumption by $\sim 50\%$.
+  - Ensured loose unzipped tracks are completely cleaned upon archive finalization.
+- **Cooperative Cancellation & Failure Teardown (`app/engine/archive_packager.py`):**
+  - Added `cancel_event` checks between track member writes to raise `DownloadCancelledException` and unlink partial staging files.
+  - Guaranteed no corrupted or partial archives are ever exposed in `COMPLETED_DIR`.
+- **Deterministic Storage Regression Tests (`tests/test_archive_storage.py`):**
+  - Added unit and integration tests verifying incremental source file reclaim, multi-format ZIP extraction integrity, cancellation teardown, and disk-full failure handling.
+
+## [4.6.0-db01] - 2026-09-28
+
+### Nuclear Audit Repair #6: DB-01 — SQLite Lock Contention from High-Frequency Progress Updates
+- **Transient Lock Bounded Exponential Backoff Retry (`app/db/database.py`):**
+  - Implemented `is_sqlite_busy_error()` detecting `SQLITE_BUSY` (code 5) and database/table locked errors.
+  - Enhanced `get_db_write(max_retries=5)` with exponential jittered retry backoff during write transaction acquisition.
+  - Preserved non-retriable immediate failures on `is_disk_full_error()` (SQLITE_FULL), `IntegrityError`, and syntax errors.
+- **Progress Write Coalescing (`app/services/job_manager.py`):**
+  - Separated volatile real-time in-memory telemetry (`context.emit(event)`) from durable SQLite progress updates.
+  - Coalesced SQLite writes to at most once per 1.5s, on $\ge 5\%$ progress deltas, or milestone completion ($\ge 99\%$), reducing disk write transactions by $99\%$ while keeping status transitions (`TAGGING`, `COMPLETED`, `CANCELLED`, `FAILED`) instantaneous.
+- **Deterministic Concurrency Regression Tests (`tests/test_concurrency_database.py`):**
+  - Added unit and integration tests verifying multi-threaded concurrent writers/readers, busy lock retry recovery, write amplification reduction, and WAL configuration.
+
+## [4.5.0-conc01] - 2026-09-28
+
+### Nuclear Audit Repair #5: CONC-01 — Windows File-Lock Race During Cancellation & Janitor Cleanup
+- **In-Memory Worker Registry Synchronization (`app/services/job_manager.py`):**
+  - Added `get_running_job_ids()` and `is_job_active()` to `JobManager`.
+  - Retained `JobContext` in `JobManager._active_jobs` until worker threads fully exit and finish post-processing.
+- **Janitor Workspace Safety Invariant (`app/engine/janitor.py`):**
+  - Updated `run_janitor_cleanup()` to query `active_job_ids = db_active_ids | job_manager.get_running_job_ids()`.
+  - Enforced strict skip of any workspace currently belonging to an active worker thread, eliminating Janitor $\leftrightarrow$ Worker file-lock collisions on Windows.
+- **Windows Safe Recursive Deletion (`app/engine/janitor.py`):**
+  - Enhanced `safe_rmtree()` with Windows read-only attribute clearing (`_handle_remove_readonly`) and exponential backoff retry.
+- **Deterministic Concurrency Regression Tests (`tests/test_concurrency_cancellation.py`):**
+  - Added deterministic unit tests verifying Janitor skipping active cancelling workspaces, post-exit cleanup, Windows read-only deletion, and multi-job isolation.
+
+## [4.4.0-ops01] - 2026-09-28
+
+### Nuclear Audit Repair #4: OPS-01 — Docker Mounted Volume Permission Resolution
+- **Step-Down Privileges Entrypoint (`docker-entrypoint.sh`, `Dockerfile`):**
+  - Added `gosu` to Debian runtime image and configured `docker-entrypoint.sh` as container entrypoint.
+  - Automatically ensures `/app/data/temp` and `/app/data/completed` exist, sets `0750` ownership to `sonora:sonora` (UID 1000), and drops privileges to unprivileged user.
+  - Eliminated container startup `PermissionError` crashes when mounting host directories or Docker volumes.
+- **Production Compose Volume Architecture (`docker-compose.yml`):**
+  - Configured `sonora-data` named Docker volume by default, ensuring automatic permission initialization while preserving host bind-mount compatibility.
+- **Application Startup Permission Probe (`app/main.py`):**
+  - Added `.write_probe` test in FastAPI `lifespan()`, logging clear actionable diagnostic messages if storage permissions are restricted.
+- **Container Configuration Regression Tests (`tests/test_production_readiness.py`):**
+  - Added test assertions validating `Dockerfile` unprivileged user/entrypoint configuration, `docker-compose.yml` named volume mapping, and `docker-entrypoint.sh` security invariants.
+
+## [4.3.0-rel01] - 2026-09-28
+
+### Nuclear Audit Repair #3: REL-01 — Disk-Full Retry Suppression & Persistence Protection
+- **Storage Exhaustion Error Classifier (`app/services/job_manager.py`):**
+  - Implemented `is_disk_full_error()` with recursive causal chain traversal inspecting `errno.ENOSPC`, `errno.EDQUOT`, Windows `ERROR_DISK_FULL` (112), `ERROR_HANDLE_DISK_FULL` (39), SQLite `SQLITE_FULL` (13), and storage limit exceptions.
+  - Ensured unambiguous distinction between storage exhaustion and transient errors (`database is locked`, timeouts, network drops).
+- **Retry Suppression & Worker Protection (`app/services/job_manager.py`):**
+  - Aborted retry loops immediately on attempt 1 when disk exhaustion is detected, eliminating worker thrashing and FFmpeg re-execution.
+  - Emitted sanitized user-facing error `"Download failed because there is not enough storage space."` without internal path exposure.
+  - Enforced scratchpad cleanup prior to terminal SQLite persistence write, maximizing available disk space for status updates.
+- **Reliability & Storage Regression Test Suite (`tests/test_reliability_disk.py`):**
+  - Created 12 deterministic unit and integration tests covering error classification, retry suppression on ENOSPC/SQLITE_FULL, transient error retry preservation, and concurrent worker safety.
+
+## [4.2.0-sec02] - 2026-09-28
+
+### Nuclear Audit Repair #2: SEC-02 — SSRF DNS Rebinding & TOCTOU Socket Pinning
+- **SSRF Connection Factory & Socket Pinning (`app/core/security.py`):**
+  - Implemented `safe_create_connection()` performing immediate pre-connect DNS resolution and validating every candidate IP address against blocked IPv4/IPv6 CIDRs.
+  - Implemented `_safe_socket_connect()` establishing connections directly to verified IP addresses, preventing secondary unvalidated OS/socket DNS resolution.
+  - Enforced dual-homed rejection: immediately aborted any host resolving to mixed public/private addresses.
+- **yt-dlp Networking Integration (`app/engine/ytdlp_engine.py`):**
+  - Hooked `yt_dlp.networking._urllib._create_http_connection` and `yt_dlp.networking._helper.create_connection` to use `safe_create_connection` across all HTTP/HTTPS and proxy requests.
+  - Maintained zero global urllib monkeypatching; scoped strictly to yt-dlp execution.
+- **SSRF & DNS Rebinding Regression Test Suite (`tests/test_security.py`):**
+  - Created 15 deterministic unit and integration tests covering public hostnames, private IP detection, TOCTOU DNS rebinding simulation, loopback, mapped IPv6, RFC1918, link-local, cloud metadata (IMDS/AWS), redirects, and dual-homed DNS responses.
+
+## [4.1.0-sec01] - 2026-09-28
+
+### Nuclear Audit Repair #1: SEC-01 — Public Multi-User Privacy Leak
+- **Cryptographic Anonymous Session Management (`app/core/session.py`, `app/core/config.py`, `app/main.py`):**
+  - Generated 256-bit cryptographically secure session IDs via `secrets.token_urlsafe(32)`.
+  - Added session cookie middleware automatically setting `sonora_session_id` (`HttpOnly`, `Path=/`, `SameSite=lax`, dynamic `Secure`).
+- **Database Schema Migration & Indexing (`app/db/repository.py`):**
+  - Added `session_id TEXT` column to `jobs` table schema and index `idx_jobs_session_id`.
+  - Added zero-downtime migration in `init_db()` to alter existing databases cleanly.
+  - Excluded legacy unassigned jobs (`session_id IS NULL`) from all public session queries.
+- **REST & SSE Endpoint Ownership Enforcement (`app/api/v1/endpoints.py`, `app/services/job_manager.py`):**
+  - Associated incoming download jobs with caller's `session_id`.
+  - Restricted `GET /api/v1/jobs` library listings strictly to caller's active session.
+  - Enforced ownership verification across `GET /api/v1/jobs/{job_id}`, `POST /api/v1/jobs/{job_id}/retry`, `POST /api/v1/jobs/{job_id}/cancel`, `GET /api/v1/jobs/{job_id}/events`, and `GET /api/v1/downloads/{job_id}/file`, returning generic `404 Not Found` on unauthorized access.
+- **Adversarial Regression Test Suite (`tests/test_security_multiuser.py`):**
+  - Created 6 comprehensive tests validating cookie lifecycle, SQLite persistence, session isolation, legacy job protection, and cross-user attack mitigation.
 
 ## [4.0.0-phase6] - 2026-09-28
 
