@@ -149,6 +149,7 @@
     elements.libraryClearSearch = document.getElementById('library-clear-search');
     elements.libraryStatusFilter = document.getElementById('library-status-filter');
     elements.libraryProfileFilter = document.getElementById('library-profile-filter');
+    elements.libraryMediaTypeFilter = document.getElementById('library-media-type-filter');
     elements.libraryRefreshBtn = document.getElementById('library-refresh-btn');
     elements.libraryClearFinishedBtn = document.getElementById('library-clear-finished-btn');
     elements.libraryFeedback = document.getElementById('library-feedback');
@@ -512,7 +513,7 @@
       warningText =
         `Source audio is ${srcCodec.toUpperCase()}, so converting to ${targetLabel} ` +
         'requires lossy re-encoding instead of direct stream copy.';
-    } else if (fmt !== 'mp4' && srcBitrate > 0) {
+    } else if (!['mp4', 'mkv', 'webm'].includes(fmt) && srcBitrate > 0) {
       const targetNum = q === 'v0' ? 245 : parseInt(q, 10) || 0;
       if (targetNum > srcBitrate + 8) {
         const targetLabel = q === 'v0' ? 'VBR V0 (~245 kbps)' : `${targetNum} kbps`;
@@ -1348,16 +1349,25 @@
     }
   }
 
+  function showArtworkValidationError(message) {
+    if (elements.readyConversionWarning) {
+      elements.readyConversionWarning.textContent = message;
+      elements.readyConversionWarning.style.display = 'block';
+    }
+  }
+
   function handleArtworkFile(file) {
     const validMimes = ['image/jpeg', 'image/png', 'image/webp'];
     if (!validMimes.includes(file.type)) {
-      alert('Unsupported image format. Please select a JPEG, PNG, or WEBP image.');
+      showArtworkValidationError(
+        'Unsupported image format. Please select a JPEG, PNG, or WEBP image.'
+      );
       return;
     }
 
     // 10 MB limit
     if (file.size > 10 * 1024 * 1024) {
-      alert('Artwork image exceeds 10 MB maximum size limit.');
+      showArtworkValidationError('Artwork image exceeds 10 MB maximum size limit.');
       return;
     }
 
@@ -2230,7 +2240,9 @@
     }
     if (elements.urlInput) {
       elements.urlInput.disabled = false;
-      elements.urlInput.value = '';
+      if (!options.keepUrl) {
+        elements.urlInput.value = '';
+      }
     }
     if (elements.startDownloadBtn) {
       elements.startDownloadBtn.disabled = false;
@@ -2281,7 +2293,9 @@
       });
     }
     elements.resetBtn.addEventListener('click', () => resetToIdle({ keepTracking: true }));
-    elements.errorRetryBtn.addEventListener('click', () => resetToIdle({ keepTracking: true }));
+    elements.errorRetryBtn.addEventListener('click', () =>
+      resetToIdle({ keepTracking: true, keepUrl: true })
+    );
     elements.cancelledResetBtn.addEventListener('click', () => resetToIdle({ keepTracking: true }));
   }
 
@@ -2433,6 +2447,7 @@
     pageSize: 15,
     status: '',
     profile: '',
+    mediaType: '',
     searchQuery: '',
     totalItems: 0,
     totalPages: 1,
@@ -2534,6 +2549,7 @@
 
       if (libraryState.status) params.append('status', libraryState.status);
       if (libraryState.profile) params.append('profile', libraryState.profile);
+      if (libraryState.mediaType) params.append('media_type', libraryState.mediaType);
       if (libraryState.searchQuery) params.append('q', libraryState.searchQuery);
 
       const res = await fetch(`/api/v1/jobs?${params.toString()}`, {
@@ -2561,6 +2577,24 @@
 
       renderLibraryTable(items);
       updateLibraryPagination(pagination);
+      const activeStatuses = new Set([
+        'queued',
+        'fetching_metadata',
+        'downloading',
+        'converting',
+        'tagging',
+      ]);
+      items.forEach((job) => {
+        if (job && job.id && activeStatuses.has(job.status) && !activeJobs.has(job.id)) {
+          startTrackingJob(job.id, {
+            title: job.title || 'Media Download',
+            format: job.format || 'mp3',
+            quality: job.quality || 'best',
+            status: job.status,
+            queuePosition: job.queue_position || null,
+          });
+        }
+      });
     } catch (err) {
       // 4. Silently ignore intentional abort cancellations without showing error UI
       if (err.name === 'AbortError' || controller.signal.aborted) {
@@ -2641,7 +2675,16 @@
 
       const metaSpan = document.createElement('span');
       metaSpan.className = 'job-meta-text';
-      metaSpan.appendChild(document.createTextNode(`ID: ${shortId} • `));
+      const metaParts = [];
+      if (job.artist) metaParts.push(String(job.artist));
+      if (job.duration_seconds && Number(job.duration_seconds) > 0) {
+        const mins = Math.floor(Number(job.duration_seconds) / 60);
+        const secs = Math.floor(Number(job.duration_seconds) % 60);
+        metaParts.push(`${mins}:${String(secs).padStart(2, '0')}`);
+      }
+      if (job.media_type) metaParts.push(String(job.media_type).toUpperCase());
+      metaParts.push(`ID: ${shortId}`);
+      metaSpan.appendChild(document.createTextNode(`${metaParts.join(' • ')} • `));
       if (safeSourceUrl) {
         const srcLink = document.createElement('a');
         srcLink.href = safeSourceUrl;
@@ -3190,7 +3233,7 @@
       const res = await fetch(`/api/v1/jobs/${jobId}/retry`, { method: 'POST' });
       const json = await res.json();
       if (!res.ok) {
-        alert(json.detail?.message || 'Failed to retry job.');
+        showLibraryFeedback(json.detail?.message || 'Failed to retry job.', true);
         return;
       }
 
@@ -3221,7 +3264,7 @@
       }
     } catch (err) {
       console.error('Error retrying job:', err);
-      alert('An error occurred while retrying the download job.');
+      showLibraryFeedback('An error occurred while retrying the download job.', true);
     } finally {
       if (btnEl) {
         btnEl.disabled = false;
@@ -3401,6 +3444,16 @@
       elements.libraryProfileFilter.addEventListener('change', () => {
         if (libraryState.debouncedSearch) libraryState.debouncedSearch.cancel();
         libraryState.profile = elements.libraryProfileFilter.value;
+        libraryState.page = 1;
+        fetchLibraryJobs();
+      });
+    }
+
+    // Media type filter
+    if (elements.libraryMediaTypeFilter) {
+      elements.libraryMediaTypeFilter.addEventListener('change', () => {
+        if (libraryState.debouncedSearch) libraryState.debouncedSearch.cancel();
+        libraryState.mediaType = elements.libraryMediaTypeFilter.value;
         libraryState.page = 1;
         fetchLibraryJobs();
       });

@@ -830,3 +830,18 @@ class TestM40MobileResponsivenessAndAccessibility:
         assert "Already up to date" in js
         assert "elements.syncChangesDrawer.replaceChildren(" in js
         assert "innerHTML" not in js
+
+    def test_ui_video_panel_disclosure_library_media_filter_and_no_alerts(self) -> None:
+        """Regression: video panel CSS toggle, MKV/WebM disclosure, media_type filter, no alerts."""
+        html = client.get("/").text
+        css = client.get("/static/css/styles.css").text
+        js = client.get("/static/js/app.js").text
+
+        assert "#video-options-panel {" in css
+        assert "#video-options-panel.is-active {" in css
+        assert "!['mp4', 'mkv', 'webm'].includes(fmt)" in js
+        assert 'id="library-media-type-filter"' in html
+        assert "params.append('media_type', libraryState.mediaType)" in js
+        assert "alert(" not in js
+        assert "keepUrl: true" in js
+

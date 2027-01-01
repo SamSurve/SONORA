@@ -922,6 +922,14 @@ body {
   margin-top: 0.75rem;
 }
 
+#video-options-panel {
+  display: none;
+}
+
+#video-options-panel.is-active {
+  display: flex;
+}
+
 .bitrate-label {
   font-size: 0.8rem;
   font-weight: 600;
